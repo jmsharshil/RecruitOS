@@ -72,9 +72,19 @@ class CandidateViewSet(viewsets.ModelViewSet):
         )
 
     def perform_create(self, serializer):
+        from .utils import _find_existing_candidate
+        email = serializer.validated_data.get('email')
+        contact = serializer.validated_data.get('contact')
+        existing = _find_existing_candidate(
+            email=email,
+            phone=contact,
+            organization=self.request.user.organization
+        )
         candidate = serializer.save(
             uploaded_by=self.request.user,
-            organization=self.request.user.organization
+            organization=self.request.user.organization,
+            is_duplicate=bool(existing),
+            duplicate_of=existing if existing else None
         )
         log_action(self.request.user, 'created', 'Candidate', candidate.id, f"Created candidate '{candidate.candidate_name}'")
         # Notifications are now handled by the background parsing task or bulk upload view
@@ -246,6 +256,7 @@ class CandidateViewSet(viewsets.ModelViewSet):
         from .utils import background_parse_resume
         TASK_QUEUE.enqueue(
             background_parse_resume,
+            user,
             str(candidate.id),
             str(organization.id)
         )
@@ -347,6 +358,11 @@ class CandidateViewSet(viewsets.ModelViewSet):
         except (AttributeError, OSError):
             pass
 
+        from .utils import _find_existing_candidate
+        existing = _find_existing_candidate(email=email, phone=contact, organization=organization)
+        is_duplicate = bool(existing)
+        duplicate_of = existing if is_duplicate else None
+
         candidate = Candidate.objects.create(
             candidate_name=candidate_name,
             profile_name=candidate_name,
@@ -362,6 +378,8 @@ class CandidateViewSet(viewsets.ModelViewSet):
             resume_file_name=resume_file.name,
             organization=organization,
             uploaded_by=user,
+            is_duplicate=is_duplicate,
+            duplicate_of=duplicate_of,
         )
         
         # Application fields
@@ -1999,9 +2017,11 @@ class TalentPoolPublicUploadView(APIView):
                 education = [education] if education and str(education).strip() else []
 
             # Duplicate handling
-            is_duplicate = parsed_data.get("duplicate", False)
-            duplicate_of = None
-            if parsed_data.get("existing_candidate_id"):
+            from .utils import _find_existing_candidate
+            existing = _find_existing_candidate(email=email, phone=phone, organization=organization)
+            is_duplicate = bool(existing) or parsed_data.get("duplicate", False)
+            duplicate_of = existing
+            if not duplicate_of and parsed_data.get("existing_candidate_id"):
                 try:
                     duplicate_of = Candidate.objects.get(
                         id=parsed_data.get("existing_candidate_id"),
@@ -2010,15 +2030,6 @@ class TalentPoolPublicUploadView(APIView):
                     )
                 except (Candidate.DoesNotExist, ValueError, TypeError):
                     pass
-            elif email:
-                old_candidate = Candidate.objects.filter(
-                    email__iexact=email,
-                    organization=organization,
-                    is_deleted=False
-                ).first()
-                if old_candidate:
-                    is_duplicate = True
-                    duplicate_of = old_candidate
 
             try:
                 # Create candidate

@@ -224,7 +224,7 @@ def parse_resume_ai(file_input):
                 pass
 
 
-def _find_existing_candidate(email: str, phone: str, organization=None):
+def _find_existing_candidate(email: str = None, phone: str = None, organization=None, exclude_id=None):
     """
     Return the first matching Candidate by email or normalized phone within the org,
     or None if no duplicate found.
@@ -232,19 +232,33 @@ def _find_existing_candidate(email: str, phone: str, organization=None):
     qs = Candidate.objects.filter(is_deleted=False)
     if organization is not None:
         qs = qs.filter(organization=organization)
+    if exclude_id is not None:
+        qs = qs.exclude(id=exclude_id)
 
     # Check email first (most reliable)
-    if email:
-        match = qs.filter(email__iexact=email).first()
-        if match:
-            return match
+    if email and str(email).strip():
+        clean_email = str(email).strip().lower()
+        if clean_email not in ("unknown", "none", "null", "not provided", "not specified", ""):
+            match = qs.exclude(email="").filter(email__iexact=clean_email).first()
+            if match:
+                return match
 
-    # Check by normalized phone
-    normalized = normalize_phone(phone) if phone else None
-    if normalized and len(normalized) >= 10:
-        match = qs.filter(contact=normalized).first()
-        if match:
-            return match
+    # Check by normalized phone or last 10 digits
+    if phone and str(phone).strip():
+        phone_str = str(phone).strip()
+        normalized = normalize_phone(phone_str)
+        digits = re.sub(r"\D", "", phone_str)
+        if normalized:
+            match = qs.exclude(contact="").filter(contact=normalized).first()
+            if match:
+                return match
+        if len(digits) >= 10:
+            last_10 = digits[-10:]
+            # Exclude repeated dummy digits like 0000000000, 9999999999
+            if len(set(last_10)) > 1:
+                match = qs.exclude(contact="").filter(contact__endswith=last_10).first()
+                if match:
+                    return match
 
     return None
 
@@ -357,14 +371,24 @@ def parse_resume_task(resume_file, organization=None):
     return data
 
 
-def background_parse_resume(user,candidate_id: str, organization_id: str = None):
+def background_parse_resume(user=None, candidate_id: str = None, organization_id: str = None, *args, **kwargs):
     """
     Background task for parsing resume using TASK_QUEUE.
+    Supports flexible arguments:
+    - (user, candidate_id, organization_id)
+    - (candidate_id, organization_id)
     Loads candidate, calls parse_resume_task (which does AI parse + org-scoped dup check),
     then selectively updates only non-placeholder fields from AI results. Marks
     is_duplicate/duplicate_of if detected. Uses logger throughout.
     """
     try:
+        import uuid
+        # Support flexible arguments if called without user: (candidate_id, organization_id)
+        if isinstance(user, (str, uuid.UUID)) and organization_id is None:
+            organization_id = candidate_id
+            candidate_id = str(user)
+            user = None
+
         candidate = Candidate.objects.get(id=candidate_id, is_deleted=False)
         organization = None
         if organization_id:
@@ -373,6 +397,8 @@ def background_parse_resume(user,candidate_id: str, organization_id: str = None)
                 organization = Organization.objects.get(id=organization_id)
             except Organization.DoesNotExist:
                 pass
+        if not organization:
+            organization = candidate.organization
 
         if not candidate.resume:
             logger.warning(f"[TASK] No resume file for candidate {candidate_id}")
@@ -424,7 +450,7 @@ def background_parse_resume(user,candidate_id: str, organization_id: str = None)
             candidate.education = education
             updated_fields.append("education")
 
-        contact = parsed.get("phone_number")
+        contact = parsed.get("contact") or parsed.get("phone_number")
         if contact and contact != candidate.contact:
             candidate.contact = contact
             updated_fields.append("contact")
@@ -439,27 +465,35 @@ def background_parse_resume(user,candidate_id: str, organization_id: str = None)
             candidate.skills = skills
             updated_fields.append("skills")
 
-        # Duplicate handling from parse_resume_task
-        if parsed.get("duplicate") and parsed.get("existing_candidate_id"):
+        # Duplicate handling
+        extracted_email = parsed.get("email") or candidate.email
+        extracted_phone = parsed.get("contact") or parsed.get("phone_number") or candidate.contact
+        existing = _find_existing_candidate(
+            email=extracted_email,
+            phone=extracted_phone,
+            organization=organization,
+            exclude_id=candidate.id
+        )
+        if not existing and parsed.get("duplicate") and parsed.get("existing_candidate_id"):
             try:
                 existing = Candidate.objects.get(
                     id=parsed["existing_candidate_id"], is_deleted=False
                 )
-                if not getattr(candidate, 'is_duplicate', False) or candidate.duplicate_of != existing:
-                    candidate.is_duplicate = True
-                    candidate.duplicate_of = existing
-                    updated_fields.append("is_duplicate")
-                    logger.info(f"[TASK] Background parse marked candidate {candidate_id} as duplicate of {existing.id}")
             except Candidate.DoesNotExist:
-                logger.warning(f"[TASK] Duplicate candidate {parsed.get('existing_candidate_id')} not found for {candidate_id}")
-            except Exception as dup_err:
-                logger.error(f"[TASK] Error setting duplicate for {candidate_id}: {dup_err}")
+                pass
+
+        if existing and (not getattr(candidate, 'is_duplicate', False) or candidate.duplicate_of != existing):
+            candidate.is_duplicate = True
+            candidate.duplicate_of = existing
+            updated_fields.append("is_duplicate")
+            logger.info(f"[TASK] Background parse marked candidate {candidate_id} as duplicate of {existing.id}")
 
         if updated_fields:
-            candidate.uploaded_by=user
+            if user and hasattr(user, 'id'):
+                candidate.uploaded_by = user
             candidate.save()
             log_action(
-                user,
+                user if hasattr(user, 'id') else None,
                 'created',
                 'Candidate',
                 candidate.id,
