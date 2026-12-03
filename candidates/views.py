@@ -1628,10 +1628,32 @@ class ApplicationViewSet(viewsets.ModelViewSet):
     def grouped_approval_queue(self, request):
         """Returns applications grouped by job, specifically for the approval queue.
         Pending applications are sorted to appear at the top."""
-        from django.db.models import Case, When, Value, IntegerField
-        
-        queryset = self.filter_queryset(self.get_queryset())
-        from django.db.models import Q
+        from django.db.models import Case, When, Value, IntegerField, Q
+
+        review_status = request.query_params.get('manager_review_status')
+        if review_status:
+            original_get = request._request.GET
+            mutable_get = original_get.copy()
+            mutable_get.pop('manager_review_status', None)
+            request._request.GET = mutable_get
+            try:
+                queryset = self.filter_queryset(self.get_queryset())
+            finally:
+                request._request.GET = original_get
+
+            statuses = [s.strip().lower() for s in review_status.split(',') if s.strip()]
+            status_q = Q()
+            if 'pending' in statuses:
+                status_q |= Q(manager_review_status='pending') | Q(interview_schedule__manager_approval_status='pending')
+            if 'accepted' in statuses or 'approved' in statuses:
+                status_q |= Q(manager_review_status='accepted') | Q(interview_schedule__manager_approval_status='approved')
+            if 'rejected' in statuses:
+                status_q |= Q(manager_review_status='rejected') | Q(interview_schedule__manager_approval_status='rejected')
+            if status_q:
+                queryset = queryset.filter(status_q)
+        else:
+            queryset = self.filter_queryset(self.get_queryset())
+
         queryset = queryset.annotate(
             is_pending=Case(
                 When(Q(manager_review_status='pending') | Q(interview_schedule__manager_approval_status='pending'), then=Value(0)),
