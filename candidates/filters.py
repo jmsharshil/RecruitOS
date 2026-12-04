@@ -125,7 +125,7 @@ class ApplicationFilterSet(django_filters.FilterSet):
     notice_period      = CharInContainsFilter(field_name='notice_period', lookup_expr='icontains')
     current_ctc        = CharInContainsFilter(field_name='current_ctc', lookup_expr='icontains')
     expected_ctc       = CharInContainsFilter(field_name='expected_ctc', lookup_expr='icontains')
-    manager_review_status = CharInFilter(field_name='manager_review_status', lookup_expr='in')
+    manager_review_status = django_filters.CharFilter(method='filter_manager_review_status')
     created_after      = django_filters.DateFilter(field_name='created_at', lookup_expr='date__gte')
     created_before     = django_filters.DateFilter(field_name='created_at', lookup_expr='date__lte')
     
@@ -150,3 +150,21 @@ class ApplicationFilterSet(django_filters.FilterSet):
         for v in values:
             q |= Q(candidate__candidate_name__icontains=v) | Q(candidate__current_profile__icontains=v)
         return queryset.filter(q)
+
+    def filter_manager_review_status(self, queryset, name, value):
+        if not value:
+            return queryset
+        values = [v.strip().lower() for v in value.split(',') if v.strip()]
+        if not values:
+            return queryset
+        q = Q()
+        for v in values:
+            if v == 'pending':
+                q |= Q(manager_review_status='pending') | Q(interview_schedule__manager_approval_status='pending')
+            elif v in ('accepted', 'approved'):
+                q |= Q(manager_review_status='accepted') | Q(interview_schedule__manager_approval_status='approved')
+            elif v == 'rejected':
+                q |= Q(manager_review_status='rejected') | Q(interview_schedule__manager_approval_status='rejected')
+            else:
+                q |= Q(manager_review_status=v)
+        return queryset.filter(q).distinct()
