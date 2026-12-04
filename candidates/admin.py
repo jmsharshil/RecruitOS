@@ -53,30 +53,47 @@ class CandidateAdmin(admin.ModelAdmin):
 @admin.register(Application)
 class ApplicationAdmin(admin.ModelAdmin):
     """Application admin to manage candidate-job relationships and pipeline stages."""
-    list_display = ['candidate', 'job', 'status', 'current_stage', 'share_date', 'organization']
-    list_filter = ['status', 'current_stage', 'organization', 'share_date']
-    search_fields = ['candidate__candidate_name', 'job__title', 'feedback']
+    list_display = [
+        'get_candidate', 'get_job', 'status', 'manager_review_status',
+        'is_deleted', 'current_stage', 'share_date', 'organization'
+    ]
+    list_filter = [
+        'status', 'manager_review_status', 'is_deleted',
+        'current_stage', 'organization', 'share_date'
+    ]
+    search_fields = [
+        'job__id', 'job__code', 'job__title',
+        'candidate__candidate_name', 'feedback'
+    ]
     readonly_fields = ['created_at', 'updated_at']
 
-    def candidate(self, obj):
+    def get_candidate(self, obj):
         return obj.candidate.candidate_name if obj.candidate else '-'
 
-    candidate.short_description = 'Candidate'
-    candidate.admin_order_field = 'candidate__candidate_name'
+    get_candidate.short_description = 'Candidate'
+    get_candidate.admin_order_field = 'candidate__candidate_name'
 
-    def job(self, obj):
-        return obj.job.title if obj.job else '-'
+    def get_job(self, obj):
+        if obj.job:
+            return f"{obj.job.code} - {obj.job.title}" if getattr(obj.job, 'code', None) else obj.job.title
+        return '-'
 
-    job.short_description = 'Job'
-    job.admin_order_field = 'job__title'
+    get_job.short_description = 'Job'
+    get_job.admin_order_field = 'job__title'
 
 
 @admin.register(InterviewSchedule)
 class InterviewScheduleAdmin(admin.ModelAdmin):
     """Interview scheduling admin with candidate and date filters."""
-    list_display = ['get_candidate', 'date', 'time', 'mode', 'interviewer_name', 'organization']
-    list_filter = ['mode', 'date', 'organization']
-    search_fields = ['application__candidate__candidate_name', 'interviewer_name', 'notes']
+    list_display = [
+        'get_candidate', 'get_job', 'manager_approval_status',
+        'date', 'time', 'mode', 'interviewer_name', 'organization'
+    ]
+    list_filter = ['manager_approval_status', 'mode', 'date', 'organization']
+    search_fields = [
+        'application__job__id', 'application__job__code', 'application__job__title',
+        'application__candidate__candidate_name', 'interviewer_name', 'notes'
+    ]
     readonly_fields = ['created_at', 'updated_at']
 
     def get_candidate(self, obj):
@@ -87,6 +104,16 @@ class InterviewScheduleAdmin(admin.ModelAdmin):
 
     get_candidate.short_description = 'Candidate'
     get_candidate.admin_order_field = 'application__candidate__candidate_name'
+
+    def get_job(self, obj):
+        """Get job code/title through application relationship."""
+        if obj.application and obj.application.job:
+            job = obj.application.job
+            return f"{job.code} - {job.title}" if getattr(job, 'code', None) else job.title
+        return '-'
+
+    get_job.short_description = 'Job'
+    get_job.admin_order_field = 'application__job__title'
 
 
 @admin.register(ClientSubmission)
