@@ -311,7 +311,8 @@ class JobViewSet(viewsets.ModelViewSet):
         Returns all applications for this job grouped by their status (stage).
         """
         job = self.get_object()
-        from candidates.models import Application, CandidateStatus
+        from django.db.models import Q
+        from candidates.models import Application, CandidateStatus, ManagerReviewStatus
         
         allowed_stages = [
             CandidateStatus.SENT_TO_CLIENT,
@@ -325,7 +326,14 @@ class JobViewSet(viewsets.ModelViewSet):
             CandidateStatus.DUPLICATE,
         ]
         
-        apps = Application.objects.filter(job=job, is_deleted=False, status__in=allowed_stages).select_related('candidate', 'interview_schedule')
+        apps = Application.objects.filter(
+            Q(status__in=allowed_stages) | Q(
+                status=CandidateStatus.SCREENING,
+                manager_review_status=ManagerReviewStatus.ACCEPTED
+            ),
+            job=job,
+            is_deleted=False,
+        ).select_related('candidate', 'interview_schedule')
         
         pipeline_data = {
             stage: [] for stage in allowed_stages
@@ -338,6 +346,8 @@ class JobViewSet(viewsets.ModelViewSet):
             if hasattr(app, 'interview_schedule'):
                 interview_schedule_data = InterviewScheduleSerializer(app.interview_schedule).data
 
+            target_stage = CandidateStatus.SENT_TO_CLIENT if app.status == CandidateStatus.SCREENING else app.status
+
             app_data = {
                 "application_id": str(app.id),
                 "candidate_id": str(app.candidate.id),
@@ -348,11 +358,11 @@ class JobViewSet(viewsets.ModelViewSet):
                 "expected_ctc": str(app.expected_ctc) if app.expected_ctc else "",
                 "notice_period": app.notice_period,
                 "notes": app.manager_review_notes or app.feedback or app.reason_for_change,
-                "status": app.status,
+                "status": target_stage,
                 "interview_schedule": interview_schedule_data
             }
             
-            pipeline_data[app.status].append(app_data)
+            pipeline_data[target_stage].append(app_data)
                 
         job_data = JobDetailSerializer(job, context={'request': request}).data
         return Response({
