@@ -47,8 +47,25 @@ class JobViewSet(viewsets.ModelViewSet):
         queryset = self.filter_queryset(self.get_queryset())
 
         # Calculate stats for the filtered jobs
-        from django.db.models import Count, Q
+        from django.db.models import Count, Q, Exists, OuterRef
         from candidates.models import Application
+
+        # Default chronology: jobs with any pending approval first, then most recent (-created_at)
+        if not request.query_params.get('ordering'):
+            try:
+                pending_apps_subquery = Application.objects.filter(
+                    job_id=OuterRef('pk'),
+                    is_deleted=False,
+                ).filter(
+                    Q(manager_review_status='pending') | Q(interview_schedule__manager_approval_status='pending')
+                )
+                queryset = queryset.annotate(
+                    has_pending=Exists(pending_apps_subquery)
+                ).order_by('-has_pending', '-created_at')
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Pending-first job ordering failed, falling back to -created_at: {e}")
+                queryset = queryset.order_by('-created_at')
         
         job_ids = queryset.values_list('id', flat=True)
         
