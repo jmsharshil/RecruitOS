@@ -287,7 +287,7 @@ class ClientViewSet(viewsets.ModelViewSet):
                 job__client=client,
                 job__is_deleted=False,
                 is_deleted=False,
-                status='hired',
+                status__in=['hired', 'joined'],
             )
             .select_related('candidate', 'job', 'current_stage')
             .order_by('-created_at')

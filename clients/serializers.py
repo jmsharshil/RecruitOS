@@ -172,7 +172,7 @@ class ClientDetailSerializer(serializers.ModelSerializer):
             for j in jobs
         )
         hired_count = sum(
-            j.applications.filter(status='hired', is_deleted=False).count()
+            j.applications.filter(status__in=['hired', 'joined'], is_deleted=False).count()
             for j in jobs
         )
         return {
