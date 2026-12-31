@@ -727,7 +727,7 @@ class UnifiedDashboardView(APIView):
             
         # 6. Hires by Client
         hires_qs = Application.objects.filter(
-            status=CandidateStatus.HIRED, 
+            status__in=[CandidateStatus.HIRED, CandidateStatus.JOINED], 
             is_deleted=False, 
             job__in=job_qs
         ).values('job__client__company_name').annotate(hires_count=Count('id')).order_by('-hires_count')
