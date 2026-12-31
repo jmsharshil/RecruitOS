@@ -79,10 +79,41 @@ def send_daily_interview_reminders():
     except Exception as e:
         logger.error(f"Error in send_daily_interview_reminders job: {e}")
 
+def run_pending_approval_3day_reminders():
+    try:
+        from candidates.tasks import send_pending_approval_3day_reminders
+        result = send_pending_approval_3day_reminders(days=3, dry_run=False)
+        logger.info(
+            f"3-day pending approval reminders completed: "
+            f"pending={result.get('pending_found', 0)}, "
+            f"emails_sent={result.get('sent_emails', 0)}, "
+            f"notified_apps={result.get('notified_applications', 0)}, "
+            f"errors={len(result.get('errors', []))}"
+        )
+    except Exception as e:
+        logger.exception(f"Error in run_pending_approval_3day_reminders job: {e}")
+
+
 def start_scheduler():
     ist_tz = pytz.timezone('Asia/Kolkata')
     scheduler = BackgroundScheduler(timezone=ist_tz)
-    # Schedule the job to run daily at 10:00 AM IST
-    scheduler.add_job(send_daily_interview_reminders, 'cron', hour=10, minute=0)
+    # Schedule daily interview reminders at 10:00 AM IST
+    scheduler.add_job(
+        send_daily_interview_reminders,
+        'cron',
+        hour=10,
+        minute=0,
+        id='daily_interview_reminders',
+        replace_existing=True,
+    )
+    # Schedule 3-day pending approval reminders daily at 10:00 AM IST
+    scheduler.add_job(
+        run_pending_approval_3day_reminders,
+        'cron',
+        hour=10,
+        minute=0,
+        id='pending_approval_3day_reminders',
+        replace_existing=True,
+    )
     scheduler.start()
-    logger.info("APScheduler started: Daily interview reminder scheduled for 10:00 AM IST.")
+    logger.info("APScheduler started: Daily interview & 3-day pending approval reminders scheduled for 10:00 AM IST.")

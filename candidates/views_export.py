@@ -66,7 +66,7 @@ class CandidateExportView(APIView):
             qs = Candidate.objects.filter(
                 is_deleted=False, 
                 organization=user.organization
-            ).prefetch_related('applications__job')
+            ).prefetch_related('applications__job', 'applications__current_stage')
 
             if user.role in [UserRole.ADMIN, UserRole.MANAGER, UserRole.RECRUITER]:
                 pass  # full org
@@ -93,50 +93,154 @@ class CandidateExportView(APIView):
 
             header_color = request.query_params.get('header_color')
             text_color = request.query_params.get('text_color')
-            
-            # Auto-detect colors from client tracker format if job_id is provided
-            if job_id and not (header_color and text_color):
-                job = Job.objects.filter(id=job_id).select_related('client').first()
-                if job and job.client:
-                    from clients.models import TeamMemberTrackerFormat
-                    tf = TeamMemberTrackerFormat.objects.filter(
-                        client=job.client,
-                        team_member_id=str(job.team_member_id) if job.team_member_id else ""
+
+            # Resolve job for client tracker format (from job_id or first matched application_id)
+            target_job = None
+            if job_id:
+                target_job = Job.objects.filter(id=job_id, organization=user.organization, is_deleted=False).select_related('client').first()
+            elif application_ids:
+                first_app_id = [x.strip() for x in application_ids.split(',') if x.strip()][0]
+                first_app = Application.objects.filter(id=first_app_id, organization=user.organization, is_deleted=False).select_related('job__client').first()
+                if first_app:
+                    target_job = first_app.job
+
+            tracker_format = None
+            if target_job and target_job.client:
+                from clients.models import TeamMemberTrackerFormat
+                if target_job.team_member_id:
+                    tracker_format = TeamMemberTrackerFormat.objects.filter(
+                        client=target_job.client,
+                        team_member_id=str(target_job.team_member_id),
+                        is_deleted=False,
                     ).first()
-                    if tf:
-                        if not header_color: header_color = tf.header_color
-                        if not text_color: text_color = tf.text_color
+                if not tracker_format:
+                    tracker_format = TeamMemberTrackerFormat.objects.filter(
+                        client=target_job.client,
+                        is_deleted=False,
+                    ).first()
+
+            if tracker_format:
+                if not header_color:
+                    header_color = tracker_format.header_color
+                if not text_color:
+                    text_color = tracker_format.text_color
 
             # If colors are detected, auto-switch to xlsx (unless explicitly forced to csv)
             if (header_color or text_color) and request.query_params.get('format') != 'csv':
                 export_format = 'xlsx'
 
             rows = []
-            for c in qs:
-                # Use cached prefetched applications, ignore soft-deleted (pool candidates have none)
-                apps = [a for a in c.applications.all() if not getattr(a, 'is_deleted', False)]
-                if application_ids:
-                    app_ids_list = [x.strip() for x in application_ids.split(',') if x.strip()]
-                    apps = [a for a in apps if str(a.id) in app_ids_list]
-                elif job_id:
-                    apps = [a for a in apps if str(a.job_id) == str(job_id)]
-                
-                app = apps[0] if apps else None
-                status = getattr(app, 'status', 'POOL')
-                share_date = getattr(app, 'share_date', '')
-                feedback = getattr(app, 'feedback', '')
-                job_title = getattr(app, 'job', None).title if app and getattr(app, 'job', None) else 'Talent Pool'
+            if tracker_format and tracker_format.columns:
+                from candidates.tasks import shorten_location
+                columns = list(tracker_format.columns)
+                norm_cols = {c.strip().lower().replace(' ', '_') for c in columns}
+                export_headers = [c.replace('_', ' ').title() for c in columns]
+                add_synopsis = 'synopsis' not in norm_cols
+                add_status = 'status' not in norm_cols
+                add_feedback = 'feedback' not in norm_cols
+                if add_synopsis:
+                    export_headers.append('Synopsis')
+                if add_status:
+                    export_headers.append('Status')
+                if add_feedback:
+                    export_headers.append('Feedback')
 
-                rows.append([
-                    c.candidate_name, c.current_company, c.current_profile,
-                    c.experience, c.current_location,
-                    str(c.education or ''), c.contact, c.email,
-                    getattr(app, 'doc', ''),
-                    getattr(app, 'current_ctc', ''), getattr(app, 'expected_ctc', ''),
-                    getattr(app, 'notice_period', ''),
-                    status, share_date, feedback,
-                    job_title,
-                ])
+                for idx, c in enumerate(qs.distinct()):
+                    apps = [a for a in c.applications.all() if not getattr(a, 'is_deleted', False)]
+                    if application_ids:
+                        app_ids_list = [x.strip() for x in application_ids.split(',') if x.strip()]
+                        apps = [a for a in apps if str(a.id) in app_ids_list]
+                    elif target_job:
+                        apps = [a for a in apps if str(a.job_id) == str(target_job.id)]
+
+                    app = apps[0] if apps else None
+                    row = []
+                    for col in columns:
+                        val = ""
+                        col_norm = col.strip().lower().replace(' ', '_')
+                        if col_norm in ['sr._no.', 'sr._no', 'sr_no.', 'sr_no', 'serial_no', 's._no.', 's_no', 's.no.', 's.no', 'sr', 'sr.no']:
+                            val = idx + 1
+                        elif col_norm in ['candidate_name', 'name', 'candidate', 'name_of_candidate']:
+                            val = c.candidate_name or ""
+                        elif col_norm in ['email', 'candidate_email_id', 'candidate_email', 'email_id', 'e-mail_id', 'e-mail']:
+                            val = c.email or ""
+                        elif col_norm in ['phone', 'contact', 'contacts', 'mobile_no.', 'mobile_no', 'mobile_number', 'mobile', 'contact_no.', 'contact_no']:
+                            val = c.contact or ""
+                        elif col_norm in ['total_experience', 'experience', 'total_exp', 'exp', 'total_years_of_exp', 'total_years_of_experience']:
+                            val = c.experience or ""
+                        elif col_norm in ['current_company', 'company', 'organization']:
+                            val = c.current_company or ""
+                        elif col_norm in ['current_designation', 'current_profile', 'designation', 'role', 'c._designation', 'c_designation']:
+                            val = c.current_profile or ""
+                        elif col_norm in ['current_ctc', 'ctc', 'cctc']:
+                            c_val = (app.current_ctc if app else None) or c.current_ctc
+                            val = f"{c_val}" if c_val else ""
+                        elif col_norm in ['expected_ctc', 'ectc']:
+                            e_val = (app.expected_ctc if app else None) or c.expected_ctc
+                            val = f"{e_val}" if e_val else ""
+                        elif col_norm in ['notice_period', 'notice']:
+                            val = (app.notice_period if app else None) or c.notice_period or ""
+                        elif col_norm in ['current_location', 'address', 'location']:
+                            val = shorten_location(c.current_location)
+                        elif col_norm == 'preferred_location':
+                            val = shorten_location((app.preferred_location if app else None) or c.preferred_location)
+                        elif col_norm == 'hike':
+                            val = (app.hike if app else None) or c.hike or ""
+                        elif col_norm in ['position_applied_for', 'position', 'job_title']:
+                            val = app.job.title if (app and app.job) else (target_job.title if target_job else "")
+                        elif col_norm == 'skills':
+                            val = ", ".join(c.skills) if isinstance(c.skills, list) else (c.skills or "")
+                        elif col_norm == 'education':
+                            val = ", ".join([e.get('degree', '') if isinstance(e, dict) else str(e) for e in c.education]) if isinstance(c.education, list) else (c.education or "")
+                        elif col_norm == 'synopsis':
+                            val = (app.synopsis or "") if app else ""
+                        elif col_norm == 'feedback':
+                            val = (app.feedback or app.manager_review_notes or "") if app else ""
+                        elif col_norm == 'status':
+                            val = (app.current_stage.name if (app and app.current_stage) else getattr(app, 'status', 'POOL')) if app else 'POOL'
+                        else:
+                            custom_fields = app.tracker_custom_fields if (app and isinstance(app.tracker_custom_fields, dict)) else {}
+                            val = custom_fields.get(col, custom_fields.get(col_norm, ""))
+
+                        if isinstance(val, str) and val.strip().lower() == "not specified":
+                            val = ""
+                        row.append(val)
+
+                    if add_synopsis:
+                        row.append((app.synopsis or "") if app else "")
+                    if add_status:
+                        row.append((app.current_stage.name if (app and app.current_stage) else getattr(app, 'status', 'POOL')) if app else 'POOL')
+                    if add_feedback:
+                        row.append((app.feedback or app.manager_review_notes or "") if app else "")
+
+                    rows.append(row)
+            else:
+                export_headers = CANDIDATE_EXPORT_HEADERS
+                for c in qs:
+                    # Use cached prefetched applications, ignore soft-deleted (pool candidates have none)
+                    apps = [a for a in c.applications.all() if not getattr(a, 'is_deleted', False)]
+                    if application_ids:
+                        app_ids_list = [x.strip() for x in application_ids.split(',') if x.strip()]
+                        apps = [a for a in apps if str(a.id) in app_ids_list]
+                    elif job_id:
+                        apps = [a for a in apps if str(a.job_id) == str(job_id)]
+                    
+                    app = apps[0] if apps else None
+                    status = getattr(app, 'status', 'POOL')
+                    share_date = getattr(app, 'share_date', '')
+                    feedback = getattr(app, 'feedback', '')
+                    job_title = getattr(app, 'job', None).title if app and getattr(app, 'job', None) else 'Talent Pool'
+
+                    rows.append([
+                        c.candidate_name, c.current_company, c.current_profile,
+                        c.experience, c.current_location,
+                        str(c.education or ''), c.contact, c.email,
+                        getattr(app, 'doc', ''),
+                        getattr(app, 'current_ctc', ''), getattr(app, 'expected_ctc', ''),
+                        getattr(app, 'notice_period', ''),
+                        status, share_date, feedback,
+                        job_title,
+                    ])
             ext = 'xlsx' if export_format == 'xlsx' else 'csv'
             filename = f'candidates_export.{ext}'
             log_msg = f"Exported {len(rows)} candidates (incl. pool)"
@@ -144,7 +248,7 @@ class CandidateExportView(APIView):
         log_action(request.user, 'exported', 'Candidate', None, log_msg)
         return generate_csv_response(
             filename, 
-            CANDIDATE_EXPORT_HEADERS, 
+            locals().get('export_headers', CANDIDATE_EXPORT_HEADERS), 
             rows, 
             export_format=export_format,
             header_color=locals().get('header_color'),

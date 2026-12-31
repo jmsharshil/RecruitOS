@@ -12,11 +12,11 @@
   {% endif %}
 
   <div style="overflow-x: auto;">
-    <table style="width: 100%; border-collapse: collapse; margin-top: 15px; border: 1px solid black; font-size: 13px;">
+    <table style="width: 100%; border-collapse: collapse; margin-top: 15px; border: 1px solid black; font-family: Calibri; font-size: 12pt;">
       <thead>
         <tr style="background-color: {{ header_color|default:'#f1f5f9' }};">
           {% for header in tracker_headers %}
-          <th style="padding: 10px; border: 1px solid black; text-align: left; white-space: nowrap; color: {{ text_color|default:'inherit' }};">{{ header }}</th>
+          <th style="padding: 10px; border: 1px solid black; text-align: left; white-space: nowrap; background-color: {{ header_color|default:'#f1f5f9' }}; color: {{ text_color|default:'inherit' }};">{{ header }}</th>
           {% endfor %}
         </tr>
       </thead>

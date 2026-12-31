@@ -240,28 +240,7 @@ class ApplicationDetailSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({
                     "non_field_errors": ["This candidate is already linked to this job requisition."]
                 })
-        
-        required_fields = {
-            'current_ctc': 'Current CTC',
-            'expected_ctc': 'Expected CTC',
-            'notice_period': 'Notice Period',
-        }
-        
-        errors = {}
-        for field, label in required_fields.items():
-            val = attrs.get(field)
-            if val is None:
-                if self.instance:
-                    val = getattr(self.instance, field, None)
-                elif candidate:
-                    val = getattr(candidate, field, None)
-                    
-            if val in [None, '', 'Not specified', 'Not provided', 0, 0.0, '0', '0.0']:
-                errors[field] = f"{label} is required."
-                
-        if errors:
-            raise serializers.ValidationError(errors)
-            
+
         return attrs
 
     def get_past_jobs(self, obj):
@@ -308,6 +287,7 @@ class CandidateListSerializer(serializers.ModelSerializer):
     Note: CTC, notice_period, reason_for_change moved to per-job Application model.
     """
     uploaded_by_name    = serializers.SerializerMethodField()
+    current_location    = serializers.SerializerMethodField()
     # applications_count  = serializers.SerializerMethodField()
     # duplicate_of_name   = serializers.SerializerMethodField()
     created_at          = DateParserDateTimeField(read_only=True)
@@ -324,6 +304,39 @@ class CandidateListSerializer(serializers.ModelSerializer):
 
     def get_uploaded_by_name(self, obj):
         return obj.uploaded_by.name if obj.uploaded_by else None
+
+    def get_current_location(self, obj):
+        import re
+        loc = obj.current_location
+        if not loc or not isinstance(loc, str):
+            return loc or ""
+        loc_clean = loc.strip()
+        if not loc_clean or loc_clean.lower() == "not specified":
+            return loc_clean
+
+        # Convert parenthetical state like "Jaipur (Rajasthan)" -> "Jaipur, Rajasthan"
+        normalized = re.sub(r'\s*[\(\[]\s*([^)\]]+?)\s*[\)\]]', r', \1', loc_clean)
+        raw_parts = [p.strip() for p in normalized.split(',') if p.strip()]
+
+        ignore_tokens = {'india', 'bharat', 'in'}
+        clean_parts = []
+        for part in raw_parts:
+            # Strip trailing pincode like "Mumbai -400078" or "Mumbai 400078"
+            cleaned = re.sub(r'\s*[-–]?\s*\b\d{5,6}\b.*$', '', part).strip(' -–,')
+            if not cleaned:
+                continue
+            if cleaned.lower() in ignore_tokens:
+                continue
+            if any(c.isdigit() for c in cleaned):
+                continue
+            if len(cleaned) <= 2:
+                continue
+            if cleaned.lower() not in [p.lower() for p in clean_parts]:
+                clean_parts.append(cleaned)
+            if len(clean_parts) == 2:
+                break
+
+        return ", ".join(clean_parts) if clean_parts else loc_clean
 
     # def get_applications_count(self, obj):
     #     return obj.applications.filter(is_deleted=False).count()
@@ -366,24 +379,6 @@ class CandidateDetailSerializer(serializers.ModelSerializer):
         return super().to_internal_value(mutable_data)
 
     def validate(self, attrs):
-        required_fields = {
-            'current_ctc': 'Current CTC',
-            'expected_ctc': 'Expected CTC',
-            'notice_period': 'Notice Period',
-        }
-        
-        errors = {}
-        for field, label in required_fields.items():
-            val = attrs.get(field)
-            if self.instance and field not in attrs:
-                val = getattr(self.instance, field, None)
-            
-            if val in [None, '', 'Not specified', 'Not provided', 0, 0.0, '0', '0.0']:
-                errors[field] = f"{label} is required."
-                
-        if errors:
-            raise serializers.ValidationError(errors)
-            
         return attrs
 
     def update(self, instance, validated_data):

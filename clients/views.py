@@ -109,7 +109,7 @@ class ClientViewSet(viewsets.ModelViewSet):
         return Client.objects.none()
 
     def get_permissions(self):
-        if self.action in ['list', 'retrieve', 'general_dropdown']:
+        if self.action in ['list', 'retrieve', 'general_dropdown', 'stats_details']:
             return [permissions.IsAuthenticated()]
         # Mutating actions (create, update, pocs, documents, status) restricted to admin/manager
         return [IsAdminOrManager()]
@@ -247,6 +247,117 @@ class ClientViewSet(viewsets.ModelViewSet):
             return Response(status=status.HTTP_204_NO_CONTENT)
         except ClientDocument.DoesNotExist:
             return Response({"error": "Document not found"}, status=status.HTTP_404_NOT_FOUND)
+
+    @action(detail=True, methods=['get'], url_path='stats-details')
+    def stats_details(self, request, pk=None):
+        """
+        GET /api/v1/clients/<id>/stats-details/?type=open_jobs|candidates_submitted|hired
+        Returns client stats counts along with the exact attached details for:
+          - open_jobs
+          - candidates_submitted (status='sent-to-client')
+          - hired_candidates (status='hired')
+        Optional ?type= filters to return only that section (stats summary is always included).
+        """
+        client = self.get_object()
+        section_type = (request.query_params.get('type') or '').strip().lower()
+        valid_types = {'', 'open_jobs', 'candidates_submitted', 'hired'}
+        if section_type not in valid_types:
+            return Response(
+                {"error": "Invalid type. Must be one of: open_jobs, candidates_submitted, hired."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        open_jobs_qs = (
+            client.jobs.filter(is_deleted=False, status='open')
+            .select_related('hiring_manager')
+            .order_by('-created_at')
+        )
+        submitted_apps_qs = (
+            Application.objects.filter(
+                job__client=client,
+                job__is_deleted=False,
+                is_deleted=False,
+                status='sent-to-client',
+            )
+            .select_related('candidate', 'job', 'current_stage')
+            .order_by('-created_at')
+        )
+        hired_apps_qs = (
+            Application.objects.filter(
+                job__client=client,
+                job__is_deleted=False,
+                is_deleted=False,
+                status='hired',
+            )
+            .select_related('candidate', 'job', 'current_stage')
+            .order_by('-created_at')
+        )
+
+        def serialize_job(j):
+            hm = j.hiring_manager
+            return {
+                "id": str(j.id),
+                "code": j.code,
+                "title": j.title,
+                "status": j.status,
+                "priority": j.priority,
+                "location": j.location,
+                "job_mode": j.job_mode,
+                "job_type": j.job_type,
+                "openings": getattr(j, 'openings', None),
+                "target_closing_date": j.target_closing_date.isoformat() if j.target_closing_date else None,
+                "created_at": j.created_at.isoformat() if j.created_at else None,
+                "hiring_manager": {
+                    "id": str(hm.id),
+                    "name": hm.name,
+                    "email": hm.email,
+                } if hm else None,
+            }
+
+        def serialize_app(a):
+            c = a.candidate
+            return {
+                "application_id": str(a.id),
+                "candidate_id": str(c.id),
+                "candidate_name": c.candidate_name,
+                "email": c.email,
+                "contact": c.contact,
+                "current_profile": c.current_profile,
+                "current_company": c.current_company,
+                "experience": c.experience,
+                "current_location": c.current_location,
+                "current_ctc": a.current_ctc or c.current_ctc or "",
+                "expected_ctc": a.expected_ctc or c.expected_ctc or "",
+                "notice_period": a.notice_period or c.notice_period or "",
+                "status": a.status,
+                "stage_name": a.current_stage.name if a.current_stage else None,
+                "job_id": str(a.job.id) if a.job else None,
+                "job_title": a.job.title if a.job else None,
+                "share_date": a.share_date.isoformat() if a.share_date else None,
+                "created_at": a.created_at.isoformat() if a.created_at else None,
+            }
+
+        open_jobs_list = [serialize_job(j) for j in open_jobs_qs] if section_type in ('', 'open_jobs') else None
+        submitted_list = [serialize_app(a) for a in submitted_apps_qs] if section_type in ('', 'candidates_submitted') else None
+        hired_list = [serialize_app(a) for a in hired_apps_qs] if section_type in ('', 'hired') else None
+
+        payload = {
+            "client_id": str(client.id),
+            "company_name": client.company_name,
+            "stats": {
+                "open_jobs": len(open_jobs_list) if open_jobs_list is not None else open_jobs_qs.count(),
+                "candidates_submitted": len(submitted_list) if submitted_list is not None else submitted_apps_qs.count(),
+                "hired_count": len(hired_list) if hired_list is not None else hired_apps_qs.count(),
+            },
+        }
+        if open_jobs_list is not None:
+            payload["open_jobs"] = open_jobs_list
+        if submitted_list is not None:
+            payload["candidates_submitted"] = submitted_list
+        if hired_list is not None:
+            payload["hired_candidates"] = hired_list
+
+        return Response(payload, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=['get'], url_path='general-dropdown')
     def general_dropdown(self, request):

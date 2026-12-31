@@ -170,6 +170,70 @@ def get_org_branding(organization, template_key: str) -> dict:
 # Main send helper
 # ---------------------------------------------------------------------------
 
+def _enforce_calibri_12pt(html: str) -> str:
+    """
+    Force inline `font-family: Calibri; font-size: 12pt;` on all text/table HTML tags
+    so email clients like Outlook (which ignore <style> inheritance and default to Aptos)
+    render every element strictly in Calibri 12pt.
+    """
+    if not html or not isinstance(html, str):
+        return html
+
+    import re
+
+    target_tags = ('body', 'div', 'p', 'table', 'th', 'td', 'span', 'a', 'li')
+    tag_pattern = re.compile(
+        r'<(?P<tag>' + '|'.join(target_tags) + r')(?P<attrs>\b[^>]*)>',
+        re.IGNORECASE
+    )
+    style_pattern = re.compile(r'style\s*=\s*(?P<quote>["\'])(?P<val>.*?)(?P=quote)', re.IGNORECASE | re.DOTALL)
+
+    calibri_css = (
+        "font-family: 'Calibri', sans-serif; font-size: 12pt; "
+        "mso-ascii-font-family: Calibri; mso-hansi-font-family: Calibri; mso-bidi-font-family: Calibri;"
+    )
+
+    def _inject(match):
+        tag = match.group('tag')
+        attrs = match.group('attrs') or ''
+        style_match = style_pattern.search(attrs)
+        if style_match:
+            quote = style_match.group('quote')
+            val = style_match.group('val')
+            # Remove any existing font-family / font-size declarations
+            val = re.sub(r'font-family\s*:[^;]*;?', '', val, flags=re.IGNORECASE)
+            val = re.sub(r'font-size\s*:[^;]*;?', '', val, flags=re.IGNORECASE)
+            val = re.sub(r'mso-(?:ascii|hansi|bidi)-font-family\s*:[^;]*;?', '', val, flags=re.IGNORECASE).strip()
+            if val and not val.endswith(';'):
+                val += ';'
+            new_style = f'style={quote}{val} {calibri_css}{quote}'
+            attrs = attrs[:style_match.start()] + new_style + attrs[style_match.end():]
+        else:
+            attrs = f' style="{calibri_css}"{attrs}'
+        return f'<{tag}{attrs}>'
+
+    html = tag_pattern.sub(_inject, html)
+
+    # Also wrap inner content of <p>, <td>, <th> in an inline <span> with Calibri 12pt
+    # so copying text from Outlook/Webmail and pasting into Microsoft Word/Outlook preserves Calibri 12pt
+    # instead of falling back to Microsoft's default Aptos font.
+    inner_wrap_pattern = re.compile(
+        r'(<(?P<tag>p|td|th)\b[^>]*>)(?P<inner>.*?)(</(?P=tag)>)',
+        re.IGNORECASE | re.DOTALL
+    )
+
+    def _wrap_inner(match):
+        open_tag = match.group(1)
+        inner = match.group('inner')
+        close_tag = match.group(4)
+        stripped = inner.strip()
+        if not stripped or stripped.lower().startswith('<font face="calibri"'):
+            return match.group(0)
+        return f'{open_tag}<font face="Calibri" style="{calibri_css}"><span style="{calibri_css}">{inner}</span></font>{close_tag}'
+
+    return inner_wrap_pattern.sub(_wrap_inner, html)
+
+
 def render_org_email(organization, subject: str, template_name: str, context: dict):
     """
     Render an email template with org branding without sending it.
@@ -188,6 +252,7 @@ def render_org_email(organization, subject: str, template_name: str, context: di
     else:
         html_message = render_to_string(f'emails/{template_name}.html', context)
 
+    html_message = _enforce_calibri_12pt(html_message)
     plain_message = context.get('plain_message', subject)
     return subject, html_message, plain_message
 
@@ -212,7 +277,7 @@ def send_org_email(organization, subject: str, template_name: str, context: dict
     context.update(branding)
 
     if html_message_override:
-        html_message = html_message_override
+        html_message = _enforce_calibri_12pt(html_message_override)
         plain_message = context.get('plain_message', subject)
     else:
         _, html_message, plain_message = render_org_email(organization, subject, template_name, context)

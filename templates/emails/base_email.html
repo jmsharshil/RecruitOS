@@ -10,15 +10,18 @@
     body,
     table,
     td,
+    th,
     p,
     a {
       margin: 0;
       padding: 0;
       border: 0;
+      font-family: Calibri;
     }
 
     body {
-      font-family: Arial, sans-serif;
+      font-family: Calibri;
+      font-size: 12pt;
       background-color: #ffffff;
       color: #333333;
       line-height: 1.6;
@@ -31,7 +34,8 @@
     }
 
     .body p {
-      font-size: 14px;
+      font-family: Calibri;
+      font-size: 12pt;
       margin-bottom: 15px;
     }
 
@@ -47,7 +51,8 @@
       color: #ffffff !important;
       text-decoration: none;
       border-radius: 4px;
-      font-size: 14px;
+      font-family: Calibri;
+      font-size: 12pt;
      
     }
 
@@ -71,7 +76,8 @@
 
     .info-box p {
       margin: 0;
-      font-size: 14px;
+      font-family: Calibri;
+      font-size: 12pt;
     }
 
     .footer {
@@ -81,7 +87,7 @@
     }
 
     .footer p {
-      font-size: 12px;
+      font-size: 12pt;
       color: #888888;
       line-height: 1.5;
       margin-bottom: 5px;
@@ -89,10 +95,10 @@
   </style>
 </head>
 
-<body>
-  <div class="wrapper">
+<body style="font-family: Calibri; font-size: 12pt;">
+  <div class="wrapper" style="font-family: Calibri; font-size: 12pt;">
     <!-- Content block -->
-    <div class="body">
+    <div class="body" style="font-family: Calibri; font-size: 12pt;">
       {% block content %}{% endblock %}
     </div>
     </div>

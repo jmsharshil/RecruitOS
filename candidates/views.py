@@ -58,7 +58,8 @@ class CandidateViewSet(viewsets.ModelViewSet):
         Destroy restricted to admin only.
         """
         if self.action in ['list', 'retrieve', 'create', 'update', 'partial_update',
-                           'parse_resume', 'upload_resume', 'mark_duplicate', 'unmark_duplicate', 'add_and_apply']:
+                           'parse_resume', 'upload_resume', 'mark_duplicate', 'unmark_duplicate',
+                           'add_and_apply', 'bulk_apply', 'bulk_add_and_apply']:
             return [permissions.IsAuthenticated()]
         if self.action == 'destroy':
             return [IsAdmin()]
@@ -133,18 +134,28 @@ class CandidateViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='upload-resume', parser_classes=[MultiPartParser, FormParser])
     def upload_resume(self, request, pk=None):
-        """Upload resume to existing candidate. Parsing now runs in background via TASK_QUEUE
-        (from common.task_queue) to avoid blocking the API call. Candidate is saved immediately
-        with the file; AI enrichment happens asynchronously and updates only empty fields.
-        Supports 'multiple upload' pattern by queuing independent parse tasks per file.
         """
+        Upload / replace resume for an existing candidate and automatically update candidate
+        information from the newly parsed CV.
+        Pass `overwrite_fields=false` if you only want to fill empty fields.
+        """
+        from pathlib import Path
+
         candidate = self.get_object()
         if 'resume' not in request.FILES:
             raise ValidationError({"error": "No file provided"})
 
         resume_file = request.FILES['resume']
+        ext = Path(getattr(resume_file, 'name', '')).suffix.lower()
+        if ext not in {'.pdf', '.doc', '.docx'}:
+            raise ValidationError({"error": f"Unsupported file type '{ext}'. Allowed: PDF, DOC, DOCX."})
+
+        overwrite_raw = request.data.get('overwrite_fields', 'true')
+        overwrite_fields = str(overwrite_raw).strip().lower() not in ('false', '0', 'no')
+
         parsed_data = {}
         updated = False
+        updated_fields = []
         successful_parse = False
 
         try:
@@ -155,7 +166,6 @@ class CandidateViewSet(viewsets.ModelViewSet):
             if isinstance(parsed, dict) and "error" not in parsed:
                 parsed_data = parsed
                 successful_parse = True
-                # Update only fields that are empty or have placeholder values.
                 mapping = {
                     'candidate_name': 'candidate_name',
                     'profile_name': 'profile_name',
@@ -167,18 +177,24 @@ class CandidateViewSet(viewsets.ModelViewSet):
                     'contact': 'contact',
                     'email': 'email',
                     'skills': 'skills',
+                    'current_ctc': 'current_ctc',
+                    'expected_ctc': 'expected_ctc',
+                    'notice_period': 'notice_period',
                 }
+                placeholders = ('', 'Not provided', 'Not specified', '0 years')
                 for pkey, mkey in mapping.items():
                     value = parsed.get(pkey)
-                    if value not in (None, '', [], {}, "Not provided", "Not specified", "0 years", 0, 0.0):
-                        current_val = getattr(candidate, mkey, None)
-                        if not current_val or str(current_val).strip() in ('', 'Not provided', 'Not specified', '0 years'):
-                            if mkey == 'skills' and isinstance(value, list):
-                                if not getattr(candidate, 'skills') or len(getattr(candidate, 'skills', [])) == 0:
-                                    setattr(candidate, mkey, value)
-                            else:
-                                setattr(candidate, mkey, value)
+                    if value in (None, '', [], {}, "Not provided", "Not specified", "0 years", 0, 0.0):
+                        continue
+                    if mkey == 'email' and isinstance(value, str):
+                        value = value.strip().lower()
+                    current_val = getattr(candidate, mkey, None)
+                    is_empty = not current_val or str(current_val).strip() in placeholders or (isinstance(current_val, list) and len(current_val) == 0)
+                    if overwrite_fields or is_empty:
+                        if current_val != value:
+                            setattr(candidate, mkey, value)
                             updated = True
+                            updated_fields.append(mkey)
         except Exception as e:
             # Silent fallback - still upload the file
             parsed_data = {"parse_error": str(e)}
@@ -193,22 +209,26 @@ class CandidateViewSet(viewsets.ModelViewSet):
         candidate.resume_file_name = resume_file.name
         candidate.save()
 
-        # Enqueue background parsing using task queue threading
-        from .utils import background_parse_resume
-        TASK_QUEUE.enqueue(
-            background_parse_resume,
-            request.user,
-            str(candidate.id),
-            str(request.user.organization.id)
-        )
-        logger.info(f"[TASK] Enqueued background parse for candidate {candidate.id} ({candidate.candidate_name})")
+        # Enqueue background parsing only if synchronous parse did not succeed
+        if not successful_parse:
+            from .utils import background_parse_resume
+            TASK_QUEUE.enqueue(
+                background_parse_resume,
+                request.user,
+                str(candidate.id),
+                str(request.user.organization.id)
+            )
+            logger.info(f"[TASK] Enqueued background parse for candidate {candidate.id} ({candidate.candidate_name})")
 
+        log_detail = f"Replaced/uploaded resume for '{candidate.candidate_name}'"
+        if updated_fields:
+            log_detail += f" | Updated fields: {', '.join(updated_fields)}"
         log_action(
             self.request.user,
             'updated',
             'Candidate',
             candidate.id,
-            f"Uploaded resume for '{candidate.candidate_name}' (background parsing queued)"
+            log_detail
         )
 
         response_data = {
@@ -419,6 +439,386 @@ class CandidateViewSet(viewsets.ModelViewSet):
         
         return Response(ApplicationDetailSerializer(application, context={'request': request}).data, status=201)
 
+    def _build_tracker_preview_for_applications(self, applications, job):
+        """
+        Build tracker preview payload (columns, rows, colors, receiver) for a list of applications
+        matching the job's client/team_member TeamMemberTrackerFormat, with safe fallback to default columns.
+        """
+        from clients.models import TeamMemberTrackerFormat
+
+        client = job.client if job else None
+        team_member_id = job.team_member_id if job else None
+
+        tracker_receiver = None
+        if client and team_member_id and isinstance(client.team_members, list):
+            for tm in client.team_members:
+                if isinstance(tm, dict) and str(tm.get('id')) == str(team_member_id):
+                    tracker_receiver = {
+                        "id": tm.get('id'),
+                        "name": tm.get('name'),
+                        "email": tm.get('email'),
+                        "phone_number": tm.get('phone_number'),
+                    }
+                    break
+
+        tracker_format = None
+        if client:
+            if team_member_id:
+                tracker_format = TeamMemberTrackerFormat.objects.filter(
+                    client_id=client.id,
+                    team_member_id=str(team_member_id),
+                    is_deleted=False,
+                ).first()
+            if not tracker_format:
+                tracker_format = TeamMemberTrackerFormat.objects.filter(
+                    client_id=client.id,
+                    is_deleted=False,
+                ).first()
+
+        if tracker_format and tracker_format.columns:
+            columns = tracker_format.columns
+            header_color = tracker_format.header_color
+            text_color = tracker_format.text_color
+        else:
+            columns = [
+                'candidate_name', 'contact', 'email', 'current_profile',
+                'experience', 'current_location', 'current_ctc', 'expected_ctc', 'notice_period'
+            ]
+            header_color = None
+            text_color = None
+
+        tracker_preview = []
+        for idx, app in enumerate(applications):
+            candidate = app.candidate
+            row = {"application_id": str(app.id)}
+            for col in columns:
+                col_norm = col.strip().lower().replace(' ', '_')
+                if col_norm in ['sr._no.', 'sr._no', 'sr_no.', 'sr_no', 'serial_no', 's._no.', 's_no', 's.no.', 's.no', 'sr', 'sr.no']:
+                    row[col] = idx + 1
+                elif col_norm in ['candidate_name', 'name', 'candidate', 'name_of_candidate']:
+                    row[col] = candidate.candidate_name or ""
+                elif col_norm in ['email', 'candidate_email_id', 'candidate_email', 'email_id', 'e-mail_id', 'e-mail']:
+                    row[col] = candidate.email or ""
+                elif col_norm in ['phone', 'contact', 'contacts', 'mobile_no.', 'mobile_no', 'mobile_number', 'mobile', 'contact_no.', 'contact_no']:
+                    row[col] = candidate.contact or ""
+                elif col_norm in ['total_experience', 'experience', 'total_exp', 'exp', 'total_years_of_exp', 'total_years_of_experience']:
+                    row[col] = candidate.experience or ""
+                elif col_norm in ['current_company', 'company', 'organization']:
+                    row[col] = candidate.current_company or ""
+                elif col_norm in ['current_designation', 'current_profile', 'designation', 'role', 'c._designation', 'c_designation']:
+                    row[col] = candidate.current_profile or ""
+                elif col_norm in ['current_ctc', 'ctc', 'cctc']:
+                    val = app.current_ctc or candidate.current_ctc
+                    row[col] = str(val) if val else ""
+                elif col_norm in ['expected_ctc', 'ectc']:
+                    val = app.expected_ctc or candidate.expected_ctc
+                    row[col] = str(val) if val else ""
+                elif col_norm in ['notice_period', 'notice']:
+                    row[col] = app.notice_period or candidate.notice_period or ""
+                elif col_norm in ['current_location', 'address', 'location']:
+                    row[col] = candidate.current_location or ""
+                elif col_norm == 'preferred_location':
+                    row[col] = app.preferred_location or candidate.preferred_location or ""
+                elif col_norm == 'hike':
+                    row[col] = app.hike or candidate.hike or ""
+                elif col_norm in ['position_applied_for', 'position', 'job_title']:
+                    row[col] = app.job.title if app.job else ""
+                elif col_norm == 'skills':
+                    row[col] = ", ".join(candidate.skills) if isinstance(candidate.skills, list) else (candidate.skills or "")
+                elif col_norm == 'education':
+                    row[col] = ", ".join([e.get('degree', '') if isinstance(e, dict) else str(e) for e in candidate.education]) if isinstance(candidate.education, list) else (candidate.education or "")
+                else:
+                    custom_fields = app.tracker_custom_fields if isinstance(app.tracker_custom_fields, dict) else {}
+                    row[col] = custom_fields.get(col, custom_fields.get(col_norm, ""))
+
+                if isinstance(row.get(col), str) and row[col].strip().lower() == "not specified":
+                    row[col] = ""
+
+            tracker_preview.append(row)
+
+        return {
+            "columns": columns,
+            "tracker_preview": tracker_preview,
+            "header_color": header_color,
+            "text_color": text_color,
+            "tracker_receiver": tracker_receiver,
+        }
+
+    @action(detail=False, methods=['post'], url_path='bulk-apply')
+    def bulk_apply(self, request):
+        """
+        Flow 1: Select multiple existing candidates and apply them to a job.
+        Creates Applications (entering the standard approve/reject queue) and immediately returns
+        the job's tracker format + editable tracker rows.
+        """
+        import uuid
+
+        job_id = request.data.get('job_id')
+        candidate_ids = request.data.get('candidate_ids', [])
+
+        if not job_id:
+            return Response({"error": "job_id is required."}, status=400)
+        try:
+            job_uuid = str(uuid.UUID(str(job_id)))
+        except (ValueError, TypeError, AttributeError):
+            return Response({"error": "job_id is not a valid UUID."}, status=400)
+
+        if not isinstance(candidate_ids, list) or not candidate_ids:
+            return Response({"error": "Provide a non-empty list of candidate_ids."}, status=400)
+
+        valid_cand_uuids = []
+        invalid_ids = []
+        for raw_id in candidate_ids:
+            try:
+                valid_cand_uuids.append(str(uuid.UUID(str(raw_id))))
+            except (ValueError, TypeError, AttributeError):
+                invalid_ids.append(raw_id)
+
+        if invalid_ids:
+            return Response(
+                {"error": "One or more candidate_ids are not valid UUIDs.", "invalid_ids": invalid_ids},
+                status=400
+            )
+
+        user = request.user
+        organization = user.organization
+
+        job = Job.objects.select_related('client').filter(
+            id=job_uuid, organization=organization, is_deleted=False
+        ).first()
+        if not job:
+            return Response({"error": "Job not found."}, status=404)
+
+        stage_id = request.data.get('current_stage_id')
+        stage = None
+        if stage_id:
+            stage = Stage.objects.filter(id=stage_id, job=job).first()
+        if not stage:
+            stage = job.stages.order_by('order').first()
+
+        synopsis = request.data.get('synopsis', '')
+        current_ctc = request.data.get('current_ctc', '')
+        expected_ctc = request.data.get('expected_ctc', '')
+        notice_period = request.data.get('notice_period', '')
+
+        candidates = list(
+            Candidate.objects.filter(
+                id__in=valid_cand_uuids,
+                organization=organization,
+                is_deleted=False,
+            )
+        )
+        if not candidates:
+            return Response({"error": "No valid candidates found."}, status=404)
+
+        existing_cand_ids = set(
+            str(cid) for cid in Application.objects.filter(
+                job=job,
+                candidate_id__in=[c.id for c in candidates],
+                is_deleted=False,
+            ).values_list('candidate_id', flat=True)
+        )
+
+        created_apps = []
+        skipped = []
+        errors = []
+
+        for cand in candidates:
+            if str(cand.id) in existing_cand_ids:
+                skipped.append({
+                    "candidate_id": str(cand.id),
+                    "candidate_name": cand.candidate_name,
+                    "reason": "Candidate already applied to this job."
+                })
+                continue
+
+            try:
+                app = Application.objects.create(
+                    candidate=cand,
+                    job=job,
+                    organization=organization,
+                    current_stage=stage,
+                    synopsis=synopsis,
+                    current_ctc=current_ctc or cand.current_ctc or '',
+                    expected_ctc=expected_ctc or cand.expected_ctc or '',
+                    notice_period=notice_period or cand.notice_period or '',
+                    created_by=user,
+                )
+                created_apps.append(app)
+                log_action(user, 'created', 'Application', app.id, f"Applied candidate '{cand.candidate_name}' to job '{job.title}' via bulk-apply")
+            except Exception as e:
+                logger.exception(f"bulk_apply failed for candidate {cand.id}: {e}")
+                errors.append({
+                    "candidate_id": str(cand.id),
+                    "candidate_name": cand.candidate_name,
+                    "error": str(e),
+                })
+
+        if not created_apps:
+            return Response({
+                "error": "No new applications were created.",
+                "skipped": skipped,
+                "errors": errors,
+            }, status=400)
+
+        from candidates.tasks import simulate_bulk_resume_submission_notification
+        simulate_bulk_resume_submission_notification([a.id for a in created_apps], action_user_id=user.id)
+
+        tracker_data = self._build_tracker_preview_for_applications(created_apps, job)
+        return Response({
+            "message": f"Successfully applied {len(created_apps)} candidate(s) to '{job.title}'.",
+            "created_count": len(created_apps),
+            "application_ids": [str(a.id) for a in created_apps],
+            "applications": ApplicationDetailSerializer(created_apps, many=True, context={'request': request}).data,
+            **tracker_data,
+            "skipped": skipped,
+            "errors": errors,
+        }, status=201)
+
+    @action(detail=False, methods=['post'], url_path='bulk-add-and-apply', parser_classes=[MultiPartParser, FormParser])
+    def bulk_add_and_apply(self, request):
+        """
+        Flow 2: Direct multiple resume upload for a job.
+        Parses each resume, creates Candidate + Application (entering the standard approve/reject queue),
+        and immediately returns the job's tracker format + editable tracker rows.
+        """
+        import uuid
+        from pathlib import Path
+        from .utils import parse_resume_task, _find_existing_candidate
+
+        job_id = request.data.get('job_id')
+        if not job_id:
+            return Response({"error": "job_id is required."}, status=400)
+        try:
+            job_uuid = str(uuid.UUID(str(job_id)))
+        except (ValueError, TypeError, AttributeError):
+            return Response({"error": "job_id is not a valid UUID."}, status=400)
+
+        resume_files = request.FILES.getlist('resumes') or request.FILES.getlist('resume')
+        if not resume_files:
+            return Response({"error": "Provide at least one resume file in 'resumes' (or 'resume')."}, status=400)
+
+        user = request.user
+        organization = user.organization
+
+        job = Job.objects.select_related('client').filter(
+            id=job_uuid, organization=organization, is_deleted=False
+        ).first()
+        if not job:
+            return Response({"error": "Job not found."}, status=404)
+
+        stage_id = request.data.get('current_stage_id')
+        stage = None
+        if stage_id:
+            stage = Stage.objects.filter(id=stage_id, job=job).first()
+        if not stage:
+            stage = job.stages.order_by('order').first()
+
+        synopsis = request.data.get('synopsis', '')
+        current_ctc = request.data.get('current_ctc', '')
+        expected_ctc = request.data.get('expected_ctc', '')
+        notice_period = request.data.get('notice_period', '')
+
+        allowed_exts = {'.pdf', '.doc', '.docx'}
+        created_apps = []
+        errors = []
+
+        for resume_file in resume_files:
+            filename = getattr(resume_file, 'name', 'unnamed')
+            ext = Path(filename).suffix.lower()
+            if ext not in allowed_exts:
+                errors.append({"file": filename, "error": f"Unsupported file type '{ext}'. Allowed: PDF, DOC, DOCX."})
+                continue
+
+            try:
+                parsed_data = {}
+                try:
+                    parsed_data = parse_resume_task(resume_file, organization=organization)
+                    if not isinstance(parsed_data, dict) or "error" in parsed_data:
+                        parsed_data = {}
+                except Exception:
+                    parsed_data = {}
+
+                candidate_name = (
+                    parsed_data.get("candidate_name")
+                    or parsed_data.get("name")
+                    or parsed_data.get("profile_name")
+                    or Path(filename).stem
+                )
+                email = (parsed_data.get("email") or "").strip().lower()
+                contact = parsed_data.get("contact") or parsed_data.get("phone_number") or parsed_data.get("phone") or ""
+                current_profile = parsed_data.get("current_profile") or parsed_data.get("title") or "Not provided"
+                current_company = parsed_data.get("current_company") or parsed_data.get("current_employer") or "Not provided"
+                current_location = parsed_data.get("current_location") or parsed_data.get("location") or "Not specified"
+                experience = parsed_data.get("experience") or "0 years"
+                education = parsed_data.get("education") if isinstance(parsed_data.get("education"), (list, dict)) else []
+                skills = parsed_data.get("skills") or []
+
+                try:
+                    resume_file.seek(0)
+                except (AttributeError, OSError):
+                    pass
+
+                existing = _find_existing_candidate(email=email, phone=contact, organization=organization)
+                is_duplicate = bool(existing)
+                duplicate_of = existing if is_duplicate else None
+
+                candidate = Candidate.objects.create(
+                    candidate_name=candidate_name,
+                    profile_name=candidate_name,
+                    email=email,
+                    contact=contact,
+                    current_profile=current_profile,
+                    current_company=current_company,
+                    current_location=current_location,
+                    experience=experience,
+                    education=education,
+                    skills=skills,
+                    resume=resume_file,
+                    resume_file_name=filename,
+                    organization=organization,
+                    uploaded_by=user,
+                    is_duplicate=is_duplicate,
+                    duplicate_of=duplicate_of,
+                )
+
+                app = Application.objects.create(
+                    candidate=candidate,
+                    job=job,
+                    organization=organization,
+                    current_stage=stage,
+                    synopsis=synopsis,
+                    current_ctc=current_ctc,
+                    expected_ctc=expected_ctc,
+                    notice_period=notice_period,
+                    created_by=user,
+                )
+                created_apps.append(app)
+                log_action(user, 'created', 'Candidate', candidate.id, "Created candidate via bulk-add-and-apply")
+                log_action(user, 'created', 'Application', app.id, f"Applied candidate '{candidate.candidate_name}' to job '{job.title}' via bulk-add-and-apply")
+            except Exception as e:
+                logger.exception(f"bulk_add_and_apply failed for file {filename}: {e}")
+                errors.append({"file": filename, "error": str(e)})
+
+        if not created_apps:
+            return Response({
+                "error": "No resumes were uploaded successfully.",
+                "errors": errors,
+            }, status=400)
+
+        from candidates.tasks import simulate_bulk_resume_submission_notification
+        simulate_bulk_resume_submission_notification([a.id for a in created_apps], action_user_id=user.id)
+
+        tracker_data = self._build_tracker_preview_for_applications(created_apps, job)
+        return Response({
+            "message": f"Successfully uploaded and applied {len(created_apps)} candidate(s) to '{job.title}'.",
+            "created_count": len(created_apps),
+            "application_ids": [str(a.id) for a in created_apps],
+            "applications": ApplicationDetailSerializer(created_apps, many=True, context={'request': request}).data,
+            **tracker_data,
+            "errors": errors,
+        }, status=201)
+
     @action(detail=True, methods=['post'], url_path='mark-duplicate')
     def mark_duplicate(self, request, pk=None):
         """
@@ -484,7 +884,8 @@ class ApplicationViewSet(viewsets.ModelViewSet):
         Destroy restricted to admin. Uses IsAdminOrManager for safety on bulk-like actions.
         """
         if self.action in ['list', 'retrieve', 'create', 'update', 'partial_update',
-                           'move_stage', 'schedule_interview', 'send_to_client',
+                           'move_stage', 'bulk_move_stage', 'schedule_interview', 'send_to_client',
+                           'preview_client_submission', 'preview_internal_submission',
                            'submit_for_review', 'review', 'bulk_review', 'grouped_approval_queue',
                            'approval_queue_list', 'manager_reminder', 'send_interview_to_client', 'update_interview_attendance']:
             return [permissions.IsAuthenticated()]
@@ -695,20 +1096,33 @@ class ApplicationViewSet(viewsets.ModelViewSet):
             
         application = self.get_object()
         stage_id = request.data.get('stage_id')
+        if not stage_id:
+            return Response({"error": "stage_id is required."}, status=400)
+
+        notes = request.data.get('notes')
+        if notes is not None and not isinstance(notes, str):
+            return Response({"error": "notes must be a string."}, status=400)
+        notes = (notes or '').strip()
+
         try:
             stage = Stage.objects.get(id=stage_id, job=application.job)
             application.current_stage = stage
             if stage.name.lower() in ["hired", "joined"]:
                 application.status = CandidateStatus.JOINED.value
+            if notes:
+                application.feedback = notes
             application.save()
-            log_action(request.user, 'updated', 'Application', application.id, f"Stage moved to {stage.name}")
+
+            audit_detail = f"Stage moved to {stage.name}" + (f" | Notes: {notes}" if notes else "")
+            log_action(request.user, 'updated', 'Application', application.id, audit_detail)
             
             # Save stage moved to history
+            history_notes = f"Moved candidate to stage '{stage.name}'" + (f" — Notes: {notes}" if notes else "")
             ApplicationHistory.objects.create(
                 application=application,
                 user=request.user,
                 action="stage_moved",
-                notes=f"Moved candidate to stage '{stage.name}'",
+                notes=history_notes,
                 organization=application.organization
             )
 
@@ -719,6 +1133,7 @@ class ApplicationViewSet(viewsets.ModelViewSet):
                     
                     manager = application.job.hiring_manager or application.job.created_by
                     if manager and manager.email:
+                        notes_line = f"\nNotes: {notes}" if notes else ""
                         context = {
                             "manager_name": manager.name,
                             "candidate_name": application.candidate.candidate_name,
@@ -726,7 +1141,7 @@ class ApplicationViewSet(viewsets.ModelViewSet):
                             "status": stage.name,
                             "url": url,
                             "org_name": application.organization.name if application.organization else "RecruitOS",
-                            "plain_message": f"The stage/status of {application.candidate.candidate_name} for {application.job.title} has been updated to {stage.name} by recruiter {request.user.name}.\nPlease review the latest status and take the necessary action."
+                            "plain_message": f"The stage/status of {application.candidate.candidate_name} for {application.job.title} has been updated to {stage.name} by recruiter {request.user.name}.{notes_line}\nPlease review the latest status and take the necessary action."
                         }
                         
                         send_org_email(
@@ -803,6 +1218,143 @@ class ApplicationViewSet(viewsets.ModelViewSet):
         except Stage.DoesNotExist:
             raise ValidationError({"error": "Invalid stage for this job", "detail": "Stage not found for this job"})
 
+    @action(detail=False, methods=['post'], url_path='bulk-move-stage')
+    def bulk_move_stage(self, request):
+        """
+        Move one or multiple applications (e.g., from 'Sent to Client' or any stage) to a target stage at once,
+        with optional `notes`.
+        """
+        import uuid
+
+        if request.user.role not in [UserRole.ADMIN, UserRole.MANAGER, UserRole.RECRUITER]:
+            return Response(
+                {"error": "Only Admins, Managers and Recruiters can change the pipeline stage."},
+                status=403
+            )
+
+        application_ids = request.data.get('application_ids', [])
+        stage_id = request.data.get('stage_id')
+        notes = request.data.get('notes')
+
+        if not isinstance(application_ids, list) or not application_ids:
+            return Response({"error": "Provide a non-empty list of application_ids."}, status=400)
+
+        if not stage_id:
+            return Response({"error": "stage_id is required."}, status=400)
+
+        if notes is not None and not isinstance(notes, str):
+            return Response({"error": "notes must be a string."}, status=400)
+        notes = (notes or '').strip()
+
+        valid_app_uuids = []
+        invalid_ids = []
+        for raw_id in application_ids:
+            try:
+                valid_app_uuids.append(str(uuid.UUID(str(raw_id))))
+            except (ValueError, TypeError, AttributeError):
+                invalid_ids.append(raw_id)
+        if invalid_ids:
+            return Response(
+                {"error": "One or more application_ids are not valid UUIDs.", "invalid_ids": invalid_ids},
+                status=400
+            )
+
+        try:
+            stage_uuid = str(uuid.UUID(str(stage_id)))
+        except (ValueError, TypeError, AttributeError):
+            return Response({"error": "stage_id is not a valid UUID."}, status=400)
+
+        stage = Stage.objects.select_related('job', 'job__hiring_manager', 'job__created_by').filter(
+            id=stage_uuid, job__organization=request.user.organization
+        ).first()
+        if not stage:
+            return Response({"error": "Invalid stage."}, status=404)
+
+        applications = list(
+            self.get_queryset()
+            .filter(id__in=valid_app_uuids)
+            .select_related('candidate', 'job', 'organization')
+        )
+        if not applications:
+            return Response({"error": "No valid applications found."}, status=404)
+
+        updated_apps = []
+        errors = []
+
+        for app in applications:
+            if app.job_id != stage.job_id:
+                errors.append(f"{app.candidate.candidate_name}: Stage '{stage.name}' does not belong to job '{app.job.title}'.")
+                continue
+
+            app.current_stage = stage
+            if stage.name.lower() in ["hired", "joined"]:
+                app.status = CandidateStatus.JOINED.value
+            if notes:
+                app.feedback = notes
+            app.save()
+
+            audit_detail = f"Stage moved to {stage.name} (bulk)" + (f" | Notes: {notes}" if notes else "")
+            log_action(request.user, 'updated', 'Application', app.id, audit_detail)
+
+            history_notes = f"Moved candidate to stage '{stage.name}'" + (f" — Notes: {notes}" if notes else "")
+            ApplicationHistory.objects.create(
+                application=app,
+                user=request.user,
+                action="stage_moved",
+                notes=history_notes,
+                organization=app.organization
+            )
+            updated_apps.append(app)
+
+        if not updated_apps:
+            return Response(
+                {"error": "No applications were moved.", "errors": errors},
+                status=400
+            )
+
+        # Send one consolidated notification email to manager if moved by a recruiter
+        if request.user.role == UserRole.RECRUITER:
+            try:
+                job = stage.job
+                manager = job.hiring_manager or job.created_by
+                if manager and manager.email:
+                    frontend_base = getattr(settings, 'FRONTEND_URL', getattr(settings, 'FRONTEND_BASE_URL', 'https://recruitos.jmstech.co'))
+                    url = f"{frontend_base}/positions/{job.id}/pipeline"
+                    names = ", ".join(a.candidate.candidate_name for a in updated_apps)
+                    notes_line = f"\nNotes: {notes}" if notes else ""
+                    context = {
+                        "manager_name": manager.name,
+                        "candidate_name": names,
+                        "job_title": job.title,
+                        "status": stage.name,
+                        "url": url,
+                        "org_name": updated_apps[0].organization.name if updated_apps[0].organization else "RecruitOS",
+                        "plain_message": (
+                            f"The stage/status of {len(updated_apps)} candidate(s) ({names}) for {job.title} "
+                            f"has been updated to {stage.name} by recruiter {request.user.name}.{notes_line}\n"
+                            f"Please review the latest status and take the necessary action."
+                        ),
+                    }
+                    send_org_email(
+                        organization=updated_apps[0].organization,
+                        subject=f"Stage Update: {len(updated_apps)} candidate(s) — {job.title}",
+                        template_name="generic_email",
+                        context=context,
+                        recipient_list=[manager.email],
+                        from_email_override=request.user.email,
+                    )
+            except Exception as e:
+                logger.error(f"Failed to send bulk stage move email to manager: {e}")
+
+        return Response({
+            "message": f"Successfully moved {len(updated_apps)} application(s) to '{stage.name}'.",
+            "updated_count": len(updated_apps),
+            "stage": stage.name,
+            "notes": notes,
+            "application_ids": [str(a.id) for a in updated_apps],
+            "errors": errors,
+        }, status=200)
+
 
 
     @action(detail=False, methods=['post'], url_path='send-to-client')
@@ -823,6 +1375,14 @@ class ApplicationViewSet(viewsets.ModelViewSet):
             cc_emails = [str(e).strip() for e in cc_emails_raw if str(e).strip()]
         else:
             cc_emails = []
+
+        to_emails_raw = request.data.get('to_emails', [])
+        if isinstance(to_emails_raw, str):
+            to_emails = [e.strip() for e in to_emails_raw.split(',') if e.strip()]
+        elif isinstance(to_emails_raw, list):
+            to_emails = [str(e).strip() for e in to_emails_raw if str(e).strip()]
+        else:
+            return Response({"error": "to_emails must be a list of emails or a comma-separated string."}, status=400)
 
         subject_override = request.data.get('subject_override')
         text_override = request.data.get('text_override')
@@ -953,7 +1513,8 @@ class ApplicationViewSet(viewsets.ModelViewSet):
 
                 simulate_bulk_client_submission_email(
                     app_ids, client_email, recipient_name, final_header, final_text, 
-                    cc_emails=cc_emails, subject_override=subject_override, text_override=text_override
+                    cc_emails=cc_emails, subject_override=subject_override, text_override=text_override,
+                    extra_to_emails=to_emails
                 )
 
         return Response({
@@ -963,72 +1524,299 @@ class ApplicationViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='preview-client-submission')
     def preview_client_submission(self, request):
-        """Preview bulk applications email to client without sending."""
+        """
+        Preview the exact bulk client submission tracker email without sending it.
+        Matches the exact template, branding, tracker columns, and colors used in `send_to_client`.
+        """
+        import uuid
+
         application_ids = request.data.get('application_ids', [])
-        
         if not isinstance(application_ids, list) or not application_ids:
-            raise ValidationError({"error": "Provide a list of application_ids"})
+            return Response(
+                {"error": "Provide a non-empty list of application_ids."},
+                status=400
+            )
+
+        # Validate UUIDs upfront to prevent DB ValueError / 500
+        valid_uuids = []
+        invalid_ids = []
+        for raw_id in application_ids:
+            try:
+                valid_uuids.append(str(uuid.UUID(str(raw_id))))
+            except (ValueError, TypeError, AttributeError):
+                invalid_ids.append(raw_id)
+
+        if invalid_ids:
+            return Response(
+                {
+                    "error": "One or more application_ids are not valid UUIDs.",
+                    "invalid_ids": invalid_ids
+                },
+                status=400
+            )
 
         header_color = request.data.get('header_color')
         text_color = request.data.get('text_color')
         subject_override = request.data.get('subject_override')
         text_override = request.data.get('text_override')
 
-        applications = self.get_queryset().filter(id__in=application_ids).select_related('job', 'candidate', 'job__client')
-        if not applications.exists():
-            return Response({"error": "No valid applications found"}, status=400)
+        cc_emails_raw = request.data.get('cc_emails', [])
+        if isinstance(cc_emails_raw, str):
+            cc_emails = [e.strip() for e in cc_emails_raw.split(',') if e.strip()]
+        elif isinstance(cc_emails_raw, list):
+            cc_emails = [str(e).strip() for e in cc_emails_raw if str(e).strip()]
+        else:
+            return Response(
+                {"error": "cc_emails must be a list of emails or a comma-separated string."},
+                status=400
+            )
 
-        first_app = applications.first()
+        to_emails_raw = request.data.get('to_emails', [])
+        if isinstance(to_emails_raw, str):
+            extra_to_emails = [e.strip() for e in to_emails_raw.split(',') if e.strip()]
+        elif isinstance(to_emails_raw, list):
+            extra_to_emails = [str(e).strip() for e in to_emails_raw if str(e).strip()]
+        else:
+            return Response(
+                {"error": "to_emails must be a list of emails or a comma-separated string."},
+                status=400
+            )
+
+        applications = list(
+            self.get_queryset()
+            .filter(id__in=valid_uuids)
+            .select_related('job', 'candidate', 'job__client', 'organization')
+        )
+        if not applications:
+            return Response(
+                {"error": "No valid applications found for the provided application_ids."},
+                status=404
+            )
+
+        warnings = []
+        found_ids = {str(app.id) for app in applications}
+        missing_ids = [uid for uid in valid_uuids if uid not in found_ids]
+        if missing_ids:
+            warnings.append(f"Some applications were not found or not accessible: {', '.join(missing_ids)}")
+
+        first_app = applications[0]
+        if not first_app.job:
+            return Response(
+                {"error": "The selected application is not linked to any job."},
+                status=400
+            )
+
+        if first_app.job.hiring_for != 'client':
+            return Response(
+                {"error": "The selected job is not hiring for a client."},
+                status=400
+            )
+
+        distinct_job_ids = {app.job_id for app in applications}
+        if len(distinct_job_ids) > 1:
+            warnings.append("Selected applications belong to multiple jobs; preview is rendered using the first job's client and tracker format.")
+
         client = first_app.job.client
-        client_email = client.email if client else "client@example.com"
-        recipient_name = client.company_name if client else "Client"
+        if not client:
+            return Response(
+                {"error": "The job associated with these applications does not have a client assigned."},
+                status=400
+            )
 
-        if client and first_app.job.team_member_id:
-            if isinstance(client.team_members, list):
-                for tm in client.team_members:
-                    if isinstance(tm, dict) and str(tm.get('id')) == str(first_app.job.team_member_id):
+        client_email = client.email or ""
+        recipient_name = client.company_name or "Client"
+
+        if first_app.job.team_member_id and isinstance(client.team_members, list):
+            found_tm = False
+            for tm in client.team_members:
+                if isinstance(tm, dict) and str(tm.get('id')) == str(first_app.job.team_member_id):
+                    found_tm = True
+                    if tm.get('email'):
                         client_email = tm.get('email')
-                        if tm.get('name'):
-                            recipient_name = tm.get('name')
-                        break
+                    else:
+                        warnings.append("Assigned team member does not have an email configured; falling back to client email.")
+                    if tm.get('name'):
+                        recipient_name = tm.get('name')
+                    break
+            if not found_tm:
+                warnings.append("Assigned team member was not found on the client; falling back to client email.")
+
+        if not client_email:
+            warnings.append("Client does not have a valid email configured.")
 
         from candidates.tasks import simulate_bulk_client_submission_email
         from clients.models import TeamMemberTrackerFormat
 
         final_header = header_color
         final_text = text_color
-        if not (final_header and final_text) and client:
+        if not (final_header and final_text):
             tf = TeamMemberTrackerFormat.objects.filter(
                 client=client,
-                team_member_id=str(first_app.job.team_member_id) if first_app.job.team_member_id else ""
+                team_member_id=str(first_app.job.team_member_id) if first_app.job.team_member_id else "",
+                is_deleted=False
             ).first()
             if tf:
-                if not final_header: final_header = tf.header_color
-                if not final_text: final_text = tf.text_color
+                if not final_header:
+                    final_header = tf.header_color
+                if not final_text:
+                    final_text = tf.text_color
 
         try:
             preview_result = simulate_bulk_client_submission_email(
-                [app.id for app in applications], 
-                client_email, 
-                recipient_name, 
-                final_header, 
-                final_text, 
+                [app.id for app in applications],
+                client_email or "client@example.com",
+                recipient_name,
+                final_header,
+                final_text,
+                cc_emails=cc_emails,
+                subject_override=subject_override,
+                text_override=text_override,
+                preview_only=True,
+                extra_to_emails=extra_to_emails
+            )
+
+            if not preview_result:
+                return Response(
+                    {"error": "Failed to generate preview. No email content was produced."},
+                    status=400
+                )
+
+            final_to_emails = []
+            seen_to = set()
+            for raw_e in ([client_email] if client_email else []) + extra_to_emails:
+                e = str(raw_e).strip()
+                if e and e.lower() not in seen_to:
+                    seen_to.add(e.lower())
+                    final_to_emails.append(e)
+
+            subject, html_message, plain_message = preview_result
+            return Response({
+                "subject": subject,
+                "html_message": html_message,
+                "plain_message": plain_message,
+                "to": client_email,
+                "to_emails": final_to_emails,
+                "recipient_name": recipient_name,
+                "cc_emails": cc_emails,
+                "header_color": final_header,
+                "text_color": final_text,
+                "application_count": len(applications),
+                "warnings": warnings,
+            }, status=200)
+        except Exception as e:
+            logger.exception(f"Failed to generate client submission preview: {e}")
+            return Response(
+                {"error": f"Failed to generate preview: {str(e)}"},
+                status=500
+            )
+
+    @action(detail=False, methods=['post'], url_path='preview-internal-submission')
+    def preview_internal_submission(self, request):
+        """
+        Preview the exact internal CV upload / tracker email (resume_submission.html) without sending it.
+        Matches the exact template, tracker fields, colors, and org branding used in `simulate_resume_submission_notification`.
+        """
+        import uuid
+
+        application_id = request.data.get('application_id')
+        if not application_id:
+            app_ids = request.data.get('application_ids', [])
+            if isinstance(app_ids, list) and app_ids:
+                application_id = app_ids[0]
+
+        if not application_id:
+            return Response(
+                {"error": "Provide application_id (or a non-empty application_ids list)."},
+                status=400
+            )
+
+        try:
+            valid_uuid = str(uuid.UUID(str(application_id)))
+        except (ValueError, TypeError, AttributeError):
+            return Response(
+                {"error": "application_id is not a valid UUID.", "invalid_id": application_id},
+                status=400
+            )
+
+        application = (
+            self.get_queryset()
+            .filter(id=valid_uuid)
+            .select_related('job', 'candidate', 'job__client', 'job__hiring_manager', 'job__created_by', 'organization')
+            .first()
+        )
+        if not application:
+            return Response(
+                {"error": "Application not found or not accessible."},
+                status=404
+            )
+
+        if not application.job:
+            return Response(
+                {"error": "The selected application is not linked to any job."},
+                status=400
+            )
+
+        header_color = request.data.get('header_color')
+        text_color = request.data.get('text_color')
+        subject_override = request.data.get('subject_override')
+        text_override = request.data.get('text_override')
+
+        warnings = []
+        manager = application.job.hiring_manager or application.job.created_by
+        manager_email = manager.email if manager and manager.email else ""
+        recipient_name = manager.name if manager and manager.name else "Manager"
+
+        if not manager_email:
+            warnings.append("No hiring manager or job creator email is configured for this job.")
+
+        final_header = header_color
+        final_text = text_color
+        if not (final_header and final_text) and application.job.client:
+            from clients.models import TeamMemberTrackerFormat
+            tf = TeamMemberTrackerFormat.objects.filter(
+                client=application.job.client,
+                team_member_id=str(application.job.team_member_id) if application.job.team_member_id else "",
+                is_deleted=False
+            ).first()
+            if tf:
+                if not final_header:
+                    final_header = tf.header_color
+                if not final_text:
+                    final_text = tf.text_color
+
+        try:
+            preview_result = simulate_resume_submission_notification(
+                application.id,
+                header_color=final_header,
+                text_color=final_text,
                 subject_override=subject_override,
                 text_override=text_override,
                 preview_only=True
             )
 
-            if preview_result:
-                subject, html_message, plain_message = preview_result
-                return Response({
-                    "subject": subject,
-                    "html_message": html_message,
-                    "plain_message": plain_message
-                }, status=200)
-            else:
-                return Response({"error": "Failed to generate preview. The operation returned None."}, status=400)
+            if not preview_result:
+                return Response(
+                    {"error": "Failed to generate internal preview. No email content was produced."},
+                    status=400
+                )
+
+            subject, html_message, plain_message = preview_result
+            return Response({
+                "subject": subject,
+                "html_message": html_message,
+                "plain_message": plain_message,
+                "to": manager_email,
+                "recipient_name": recipient_name,
+                "header_color": final_header,
+                "text_color": final_text,
+                "warnings": warnings,
+            }, status=200)
         except Exception as e:
-            return Response({"error": f"Failed to generate preview: {str(e)}"}, status=500)
+            logger.exception(f"Failed to generate internal submission preview: {e}")
+            return Response(
+                {"error": f"Failed to generate internal preview: {str(e)}"},
+                status=500
+            )
 
     @action(detail=False, methods=['post'], url_path='resend-client')
     def resend_to_client(self, request):
@@ -1048,6 +1836,14 @@ class ApplicationViewSet(viewsets.ModelViewSet):
             cc_emails = [str(e).strip() for e in cc_emails_raw if str(e).strip()]
         else:
             cc_emails = []
+
+        to_emails_raw = request.data.get('to_emails', [])
+        if isinstance(to_emails_raw, str):
+            to_emails = [e.strip() for e in to_emails_raw.split(',') if e.strip()]
+        elif isinstance(to_emails_raw, list):
+            to_emails = [str(e).strip() for e in to_emails_raw if str(e).strip()]
+        else:
+            return Response({"error": "to_emails must be a list of emails or a comma-separated string."}, status=400)
 
         subject_override = request.data.get('subject_override')
         text_override = request.data.get('text_override')
@@ -1176,7 +1972,8 @@ class ApplicationViewSet(viewsets.ModelViewSet):
                     cc_emails=cc_emails,
                     from_email_override=request.user.email,
                     subject_override=subject_override,
-                    text_override=text_override
+                    text_override=text_override,
+                    extra_to_emails=to_emails
                 )
 
         return Response({
@@ -1318,7 +2115,13 @@ class ApplicationViewSet(viewsets.ModelViewSet):
         existing_schedule = None
         if hasattr(application, 'interview_schedule'):
             existing_schedule = application.interview_schedule
-            
+
+        raw_note = request.data.get('notes', request.data.get('note'))
+        if raw_note is not None and not isinstance(raw_note, str):
+            return Response({"error": "notes must be a string."}, status=400)
+        note_text = (raw_note or '').strip()
+        prev_notes = (existing_schedule.notes or '').strip() if existing_schedule else ''
+
         serializer = InterviewScheduleSerializer(existing_schedule, data=request.data)
         if serializer.is_valid():
             schedule = serializer.save(
@@ -1327,17 +2130,30 @@ class ApplicationViewSet(viewsets.ModelViewSet):
                 manager_approval_status='pending', # Reset to pending on resubmit
                 attendance_status='pending'        # Reset attendance status on resubmit
             )
+            if existing_schedule and note_text:
+                if prev_notes and prev_notes != note_text:
+                    schedule.notes = f"{prev_notes}\n\n[Rescheduled]: {note_text}"
+                else:
+                    schedule.notes = note_text
+                schedule.save(update_fields=['notes'])
+
             application.status = CandidateStatus.INTERVIEW_ALIGN.value
             application.save()
-            log_action(request.user, 'updated', 'Application', application.id, f"Scheduled interview for {application.candidate.candidate_name}")
+
+            action_verb = "Rescheduled" if existing_schedule else "Scheduled"
+            audit_detail = f"{action_verb} interview for {application.candidate.candidate_name}" + (f" | Notes: {note_text}" if note_text else "")
+            log_action(request.user, 'updated', 'Application', application.id, audit_detail)
             
             # Save interview scheduled to history
-            action_verb = "Updated" if existing_schedule else "Proposed"
+            history_verb = "Rescheduled" if existing_schedule else "Proposed"
+            history_notes = f"{history_verb} {schedule.mode} interview on {schedule.date} at {schedule.time}. Pending manager approval."
+            if note_text:
+                history_notes += f" Notes: {note_text}"
             ApplicationHistory.objects.create(
                 application=application,
                 user=request.user,
                 action="interview_scheduled",
-                notes=f"{action_verb} {schedule.mode} interview on {schedule.date} at {schedule.time}. Pending manager approval.",
+                notes=history_notes,
                 organization=application.organization
             )
             
@@ -1354,22 +2170,39 @@ class ApplicationViewSet(viewsets.ModelViewSet):
         status = request.data.get('status')
         if status not in ['approved', 'rejected']:
             raise ValidationError({"error": "Status must be 'approved' or 'rejected'"})
+
+        raw_note = request.data.get('notes', request.data.get('note'))
+        if raw_note is not None and not isinstance(raw_note, str):
+            return Response({"error": "notes must be a string."}, status=400)
+        note_text = (raw_note or '').strip()
+
         try:
             schedule = application.interview_schedule
             schedule.manager_approval_status = status
+            if note_text:
+                if schedule.notes:
+                    schedule.notes = f"{schedule.notes}\n\n[Manager {status.title()}]: {note_text}"
+                else:
+                    schedule.notes = f"[Manager {status.title()}]: {note_text}"
             schedule.save()
-            log_action(request.user, 'updated', 'InterviewSchedule', schedule.id, f"Manager {status} interview schedule for {application.candidate.candidate_name}")
+
+            audit_detail = f"Manager {status} interview schedule for {application.candidate.candidate_name}" + (f" | Notes: {note_text}" if note_text else "")
+            log_action(request.user, 'updated', 'InterviewSchedule', schedule.id, audit_detail)
+
+            history_notes = f"Manager {status} the interview schedule."
+            if note_text:
+                history_notes += f" Notes: {note_text}"
             ApplicationHistory.objects.create(
                 application=application,
                 user=request.user,
                 action=f"interview_{status}",
-                notes=f"Manager {status} the interview schedule.",
+                notes=history_notes,
                 organization=application.organization
             )
             send_interview_approval_result_email(schedule.id, action_user_id=request.user.id)
             if status == 'approved':
                 simulate_interview_reminder(schedule.id, action_user_id=request.user.id)
-            return Response({"message": f"Interview schedule {status}"})
+            return Response({"message": f"Interview schedule {status}", "notes": note_text})
         except InterviewSchedule.DoesNotExist:
             raise ValidationError({"error": "No interview schedule found for this application"})
 

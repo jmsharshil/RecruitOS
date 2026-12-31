@@ -5,7 +5,7 @@
   <p>Dear {{ client_name }},</p>
   <p>{{ plain_message|default:"Please review the profile below." }}</p>
 
-  <table style="width: 100%; border-collapse: collapse; margin-top: 15px; border: 1px solid black; font-size: 14px;">
+  <table style="width: 100%; border-collapse: collapse; margin-top: 15px; border: 1px solid black; font-family: Calibri; font-size: 12pt;">
     {% for field in tracker_fields %}
     <tr {% if forloop.counter|divisibleby:2 %}style="background-color: #f8fafc;"{% endif %}>
       <th style="padding: 10px; border: 1px solid black; text-align: left; width: 30%; background-color: {{ header_color|default:'transparent' }}; color: {{ text_color|default:'inherit' }};">{{ field.label }}</th>

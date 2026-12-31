@@ -175,7 +175,7 @@ def simulate_client_submission_email(application_id, client_email, recipient_nam
 
 
 @run_in_thread
-def simulate_bulk_client_submission_email(application_ids, client_email, recipient_name=None, header_color=None, text_color=None, cc_emails=None, from_email_override=None, subject_override=None, text_override=None, preview_only=False):
+def simulate_bulk_client_submission_email(application_ids, client_email, recipient_name=None, header_color=None, text_color=None, cc_emails=None, from_email_override=None, subject_override=None, text_override=None, preview_only=False, extra_to_emails=None):
     """Send a bulk client submission email containing a tracker of multiple candidates. Can also be used to preview."""
     try:
         if not application_ids:
@@ -227,17 +227,25 @@ def simulate_bulk_client_submission_email(application_ids, client_email, recipie
             from accounts.email_utils import render_org_email
             return render_org_email(org, final_subject, 'bulk_client_submission', context)
 
+        recipient_list = []
+        seen_to = set()
+        for raw_email in ([client_email] if client_email else []) + (extra_to_emails or []):
+            e = str(raw_email).strip()
+            if e and e.lower() not in seen_to:
+                seen_to.add(e.lower())
+                recipient_list.append(e)
+
         send_org_email(
             organization=org,
             subject=final_subject,
             template_name='bulk_client_submission',
             context=context,
-            recipient_list=[client_email],
+            recipient_list=recipient_list,
             attachments=attachments,
             from_email_override=from_email,
             cc_list=cc_emails
         )
-        logger.info(f"Bulk client submission email sent for {len(applications)} apps to {client_email}")
+        logger.info(f"Bulk client submission email sent for {len(applications)} apps to {recipient_list}")
         return True
     except Exception as e:
         logger.error(f"Bulk client submission email failed: {e}")
@@ -319,8 +327,8 @@ def simulate_interview_reminder(interview_schedule_id, action_user_id=None):
 
 
 @run_in_thread
-def simulate_resume_submission_notification(obj_id):
-    """Notify about new resume submission. Supports Application (job-specific) or pure pool Candidate (obj_id = candidate.id)."""
+def simulate_resume_submission_notification(obj_id, header_color=None, text_color=None, subject_override=None, text_override=None, preview_only=False):
+    """Notify about new resume submission. Supports Application (job-specific) or pure pool Candidate (obj_id = candidate.id). Can also be used to preview."""
     try:
         application = Application.objects.select_related('candidate', 'job', 'job__client', 'organization').get(id=obj_id)
         candidate = application.candidate
@@ -329,19 +337,43 @@ def simulate_resume_submission_notification(obj_id):
         manager = application.job.hiring_manager or application.job.created_by
         
         frontend_base = getattr(settings, 'FRONTEND_URL', getattr(settings, 'FRONTEND_BASE_URL', 'https://recruitos.jmstech.co'))
+
+        final_header = header_color
+        final_text = text_color
+        if not (final_header and final_text) and application.job and application.job.client:
+            from clients.models import TeamMemberTrackerFormat
+            tf = TeamMemberTrackerFormat.objects.filter(
+                client=application.job.client,
+                team_member_id=str(application.job.team_member_id) if application.job.team_member_id else "",
+                is_deleted=False
+            ).first()
+            if tf:
+                if not final_header:
+                    final_header = tf.header_color
+                if not final_text:
+                    final_text = tf.text_color
         
         # Prepare context for the email template
         context = {
             'recipient_name': manager.name if manager else 'Manager',
             'candidate_name': candidate.candidate_name,
+            'job_title': application.job.title,
             'tracker_fields': build_tracker_fields(application, candidate),
+            'header_color': final_header,
+            'text_color': final_text,
             'synopsis': application.synopsis if application.synopsis else None,
             'url': f"{frontend_base}/approvals/{application.job.id}",
-            'plain_message': f"A new candidate, {candidate.candidate_name}, has been added for {application.job.title}.\nPlease review the candidate profile and take the necessary action.",
+            'plain_message': text_override if text_override else f"A new candidate, {candidate.candidate_name}, has been added for {application.job.title}.\nPlease review the candidate profile and take the necessary action.",
             'notification_name': candidate.candidate_name,
             'notification_event': "New Resume",
             'notification_process': "Application"
         }
+
+        final_subject = subject_override if subject_override else f"New CV Uploaded: {candidate.candidate_name} for '{application.job.title}'"
+
+        if preview_only:
+            from accounts.email_utils import render_org_email
+            return render_org_email(org, final_subject, 'resume_submission', context)
         
         from accounts.email_utils import send_org_email
         
@@ -821,65 +853,359 @@ def simulate_bulk_client_reminder_email(application_ids, client_email, recipient
     except Exception as e:
         logger.error(f"Bulk client reminder email failed: {e}")
 
+def _send_grouped_manager_reminder_emails(applications, action_user_id=None, record_history_action=None):
+    """
+    Core helper: groups pending applications by (manager_email, job_id), builds the exact
+    CV-upload approve/reject email format (`resume_submission.html`) with tracker table + colors + CV attachments,
+    and sends ONE consolidated reminder email per (manager, job) mentioning all pending candidates.
+    Logs to EmailLog (via send_org_email), AuditLog (via log_action), and ApplicationHistory.
+    """
+    from accounts.email_utils import send_org_email
+    from clients.models import TeamMemberTrackerFormat
+    from candidates.models import ApplicationHistory
+    from audit.utils import log_action
+
+    summary = {"sent_emails": 0, "notified_applications": 0, "errors": []}
+
+    manager_job_groups = {}
+    for app in applications:
+        if not app.job:
+            summary["errors"].append(f"Application {app.id}: not linked to a job.")
+            continue
+        manager = app.job.hiring_manager or app.job.created_by
+        if not (manager and manager.email):
+            summary["errors"].append(
+                f"Application {app.id} ({app.candidate.candidate_name}): no hiring manager/creator email configured."
+            )
+            continue
+        group_key = (manager.email.strip().lower(), app.job_id)
+        if group_key not in manager_job_groups:
+            manager_job_groups[group_key] = {
+                'manager': manager,
+                'job': app.job,
+                'apps': [],
+            }
+        manager_job_groups[group_key]['apps'].append(app)
+
+    action_user = None
+    from_email = None
+    if action_user_id:
+        from accounts.models import User
+        action_user = User.objects.filter(id=action_user_id).first()
+        if action_user:
+            from_email = action_user.email
+
+    frontend_base = getattr(settings, 'FRONTEND_URL', getattr(settings, 'FRONTEND_BASE_URL', 'https://recruitos.jmstech.co'))
+
+    for (m_email, _job_id), group in manager_job_groups.items():
+        manager = group['manager']
+        job = group['job']
+        apps = group['apps']
+        org = apps[0].organization
+
+        try:
+            tracker_headers, candidates_data, attachments, synopses = _build_tracker_and_attachments_for_apps(apps, job)
+
+            header_color = None
+            text_color = None
+            if job.client:
+                tf = None
+                if job.team_member_id:
+                    tf = TeamMemberTrackerFormat.objects.filter(
+                        client=job.client,
+                        team_member_id=str(job.team_member_id),
+                        is_deleted=False,
+                    ).first()
+                if not tf:
+                    tf = TeamMemberTrackerFormat.objects.filter(
+                        client=job.client,
+                        is_deleted=False,
+                    ).order_by('-updated_at').first()
+                if tf:
+                    header_color = tf.header_color
+                    text_color = tf.text_color
+
+            # Use action_user if manually triggered; otherwise send from the recruiter/uploader who created the application
+            group_from_email = from_email
+            if not group_from_email:
+                for a in apps:
+                    uploader = a.created_by or a.candidate.uploaded_by
+                    if uploader and uploader.email:
+                        group_from_email = uploader.email
+                        break
+
+            # Determine reminder number (max reminder_count across group + 1)
+            max_prev = max((getattr(a, 'reminder_count', 0) or 0) for a in apps)
+            reminder_num = max_prev + 1
+            reminder_prefix = "Reminder" if reminder_num == 1 else f"Reminder #{reminder_num}"
+
+            if len(apps) == 1:
+                cand_name = apps[0].candidate.candidate_name
+                subject = f"{reminder_prefix}: New CV Uploaded: {cand_name} for '{job.title}'"
+                custom_intro = (
+                    f"A new candidate, {cand_name}, has been added for {job.title}.\n"
+                    f"Please review the candidate profile and take the necessary action."
+                )
+            else:
+                subject = f"{reminder_prefix}: {len(apps)} CVs Pending Approval for '{job.title}'"
+                custom_intro = (
+                    f"{len(apps)} candidates have been added for {job.title} and are still pending your approval.\n"
+                    f"Please review the candidate profiles below and take the necessary action."
+                )
+
+            context = {
+                'recipient_name': manager.name or 'Manager',
+                'candidate_name': apps[0].candidate.candidate_name,
+                'job_title': job.title,
+                'custom_intro': custom_intro,
+                'tracker_headers': tracker_headers,
+                'candidates_data': candidates_data,
+                'synopses': synopses,
+                'header_color': header_color,
+                'text_color': text_color,
+                'url': f"{frontend_base}/approvals/{job.id}",
+                'plain_message': custom_intro,
+                'notification_name': apps[0].candidate.candidate_name if len(apps) == 1 else f"{len(apps)} Candidates",
+                'notification_event': f"{reminder_prefix}: Pending Approval",
+                'notification_process': "Application",
+            }
+
+            send_org_email(
+                organization=org,
+                subject=subject,
+                template_name='resume_submission',
+                context=context,
+                recipient_list=[m_email],
+                attachments=attachments,
+                from_email_override=group_from_email,
+            )
+
+            for app in apps:
+                if record_history_action:
+                    try:
+                        ApplicationHistory.objects.create(
+                            application=app,
+                            user=action_user,
+                            action=record_history_action,
+                            notes=f"Sent {reminder_prefix} pending approval email to {m_email}",
+                            organization=app.organization,
+                        )
+                    except Exception as hist_err:
+                        logger.warning(f"Could not record reminder history for app {app.id}: {hist_err}")
+
+                try:
+                    log_action(
+                        user=action_user,
+                        action='reminder_sent',
+                        entity='Application',
+                        entity_id=app.id,
+                        details=f"Sent {reminder_prefix} pending approval email for '{app.candidate.candidate_name}' (Job: '{job.title}') to {m_email}",
+                        organization=app.organization,
+                    )
+                except Exception as audit_err:
+                    logger.warning(f"Could not record audit log for app {app.id}: {audit_err}")
+
+            summary["sent_emails"] += 1
+            summary["notified_applications"] += len(apps)
+            logger.info(f"Sent {reminder_prefix} manager email to {m_email} for {len(apps)} application(s) on job '{job.title}'")
+        except Exception as e:
+            logger.exception(f"Failed to send manager reminder email to {m_email} for job {job.id}: {e}")
+            summary["errors"].append(f"Manager {m_email} (Job '{job.title}'): {str(e)}")
+
+    return summary
+
+
+def send_pending_approval_3day_reminders(days=3, dry_run=False):
+    """
+    Recurring 3-day reminder:
+    Find all Applications whose manager_review_status is still 'pending' where:
+      - No reminder has been sent yet AND created_at <= now - `days` days (1st reminder), OR
+      - The last reminder was sent at least `days` days ago (2nd, 3rd, ... reminder until approved/rejected).
+    Sends ONE consolidated reminder email per (manager, job) in the exact `resume_submission.html` format
+    with tracker table + colors + CVs, and logs to EmailLog, AuditLog, and ApplicationHistory.
+    """
+    from django.utils import timezone
+    from django.db.models import Max, Count, Q
+    from datetime import timedelta
+    from candidates.models import ManagerReviewStatus
+
+    cutoff = timezone.now() - timedelta(days=days)
+    action_key = "pending_approval_3day_reminder"
+
+    pending_apps = list(
+        Application.objects.filter(
+            is_deleted=False,
+            job__is_deleted=False,
+            candidate__is_deleted=False,
+            manager_review_status=ManagerReviewStatus.PENDING.value,
+        )
+        .annotate(
+            last_reminder_at=Max('history__created_at', filter=Q(history__action=action_key)),
+            reminder_count=Count('history', filter=Q(history__action=action_key)),
+        )
+        .filter(
+            Q(last_reminder_at__isnull=True, created_at__lte=cutoff)
+            | Q(last_reminder_at__isnull=False, last_reminder_at__lte=cutoff)
+        )
+        .select_related('candidate', 'job', 'job__client', 'job__hiring_manager', 'job__created_by', 'organization')
+        .order_by('created_at')
+    )
+
+    if not pending_apps:
+        return {"sent_emails": 0, "notified_applications": 0, "pending_found": 0, "errors": []}
+
+    if dry_run:
+        return {
+            "sent_emails": 0,
+            "notified_applications": 0,
+            "pending_found": len(pending_apps),
+            "application_ids": [str(a.id) for a in pending_apps],
+            "errors": [],
+        }
+
+    result = _send_grouped_manager_reminder_emails(
+        pending_apps,
+        action_user_id=None,
+        record_history_action=action_key,
+    )
+    result["pending_found"] = len(pending_apps)
+    return result
+
+
 @run_in_thread
-def simulate_manager_reminder_email(application_ids, action_user_id=None):
+def simulate_bulk_resume_submission_notification(application_ids, action_user_id=None):
+    """
+    Send ONE consolidated internal CV-upload notification email (resume_submission.html)
+    to the hiring manager / job creator for a batch of applications uploaded at the same time.
+    Includes all candidates in a single tracker table + attaches all CVs.
+    """
     try:
         if not application_ids:
             return
 
-        applications = Application.objects.select_related(
-            'candidate', 'job', 'job__hiring_manager', 'job__created_by', 'organization'
-        ).filter(id__in=application_ids)
-
-        if not applications.exists():
+        applications = list(
+            Application.objects.select_related(
+                'candidate', 'job', 'job__client', 'job__hiring_manager', 'job__created_by', 'organization'
+            ).filter(id__in=application_ids, is_deleted=False)
+        )
+        if not applications:
             return
 
-        manager_groups = {}
-        for app in applications:
-            manager = app.job.hiring_manager or app.job.created_by
-            if manager and manager.email:
-                if manager.email not in manager_groups:
-                    manager_groups[manager.email] = {
-                        'manager': manager,
-                        'apps': []
-                    }
-                manager_groups[manager.email]['apps'].append(app)
-        
-        from accounts.email_utils import send_org_email
-        
+        if len(applications) == 1:
+            simulate_resume_submission_notification(applications[0].id)
+            return
+
+        first_app = applications[0]
+        job = first_app.job
+        org = first_app.organization
+        manager = job.hiring_manager or job.created_by
+        frontend_base = getattr(settings, 'FRONTEND_URL', getattr(settings, 'FRONTEND_BASE_URL', 'https://recruitos.jmstech.co'))
+
+        # In-app notification for the uploader (consolidated)
+        uploader = first_app.created_by or first_app.candidate.uploaded_by
+        if uploader and uploader.organization_id == org.id:
+            try:
+                from notifications.services import NotificationService
+                NotificationService.create_notification(
+                    user=uploader,
+                    organization=org,
+                    title="New Resumes Submitted",
+                    message=f"{len(applications)} resumes submitted for '{job.title}'.",
+                    type='info',
+                    link=f"/approvals/{job.id}",
+                    name=f"{len(applications)} Candidates",
+                    event="New Resumes",
+                    process="Application",
+                )
+            except Exception as notif_err:
+                logger.warning(f"Could not create bulk upload notification: {notif_err}")
+
+        if not (manager and manager.email):
+            logger.warning(f"No manager email configured for job {job.id}; skipping bulk CV upload email.")
+            return
+
+        tracker_headers, candidates_data, attachments, synopses = _build_tracker_and_attachments_for_apps(applications, job)
+
+        header_color = None
+        text_color = None
+        if job.client:
+            from clients.models import TeamMemberTrackerFormat
+            tf = TeamMemberTrackerFormat.objects.filter(
+                client=job.client,
+                team_member_id=str(job.team_member_id) if job.team_member_id else "",
+                is_deleted=False,
+            ).first()
+            if not tf:
+                tf = TeamMemberTrackerFormat.objects.filter(
+                    client=job.client,
+                    is_deleted=False,
+                ).first()
+            if tf:
+                header_color = tf.header_color
+                text_color = tf.text_color
+
         from_email = None
         if action_user_id:
             from accounts.models import User
             action_user = User.objects.filter(id=action_user_id).first()
             if action_user:
                 from_email = action_user.email
-                
-        frontend_base = getattr(settings, 'FRONTEND_URL', getattr(settings, 'FRONTEND_BASE_URL', 'https://recruitos.jmstech.co'))
+        if not from_email and uploader:
+            from_email = uploader.email
 
-        for m_email, group in manager_groups.items():
-            manager = group['manager']
-            apps = group['apps']
-            
-            lines = []
-            for app in apps:
-                lines.append(f"- {app.candidate.candidate_name} for {app.job.title}")
-            app_list_str = "\n".join(lines)
-            
-            context = {
-                'manager_name': manager.name,
-                'plain_message': f"This is a reminder to review the following candidate applications pending your approval:\n\n{app_list_str}\n\nPlease visit the Approval Queue on your dashboard: {frontend_base}/approval-queue",
-            }
-            
-            send_org_email(
-                organization=apps[0].organization,
-                subject=f"Reminder: {len(apps)} applications pending review",
-                template_name='generic_email',
-                context=context,
-                recipient_list=[m_email],
-                from_email_override=from_email,
-            )
-            logger.info(f"Sent manager reminder email to {m_email} for {len(apps)} applications")
+        custom_intro = (
+            f"{len(applications)} new candidates have been added for {job.title}.\n"
+            f"Please review the candidate profiles below and take the necessary action."
+        )
 
+        context = {
+            'recipient_name': manager.name or 'Manager',
+            'candidate_name': f"{len(applications)} Candidates",
+            'job_title': job.title,
+            'custom_intro': custom_intro,
+            'tracker_headers': tracker_headers,
+            'candidates_data': candidates_data,
+            'synopses': synopses,
+            'header_color': header_color,
+            'text_color': text_color,
+            'url': f"{frontend_base}/approvals/{job.id}",
+            'plain_message': custom_intro,
+            'notification_name': f"{len(applications)} Candidates",
+            'notification_event': "New Resumes",
+            'notification_process': "Application",
+        }
+
+        from accounts.email_utils import send_org_email
+        send_org_email(
+            organization=org,
+            subject=f"New CVs Uploaded: {len(applications)} candidates for '{job.title}'",
+            template_name='resume_submission',
+            context=context,
+            recipient_list=[manager.email],
+            from_email_override=from_email,
+            attachments=attachments,
+        )
+        logger.info(f"Consolidated CV review email sent to manager {manager.email} for {len(applications)} applications on job '{job.title}'")
+    except Exception as e:
+        logger.exception(f"Failed to send consolidated bulk CV upload email: {e}")
+
+
+@run_in_thread
+def simulate_manager_reminder_email(application_ids, action_user_id=None):
+    try:
+        if not application_ids:
+            return
+
+        applications = list(
+            Application.objects.select_related(
+                'candidate', 'job', 'job__client', 'job__hiring_manager', 'job__created_by', 'organization'
+            ).filter(id__in=application_ids, is_deleted=False)
+        )
+
+        if not applications:
+            return
+
+        _send_grouped_manager_reminder_emails(applications, action_user_id=action_user_id)
     except Exception as e:
         logger.error(f"Failed to send manager reminder email: {e}")
 
