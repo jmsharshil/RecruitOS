@@ -319,10 +319,14 @@ class CandidateListSerializer(serializers.ModelSerializer):
         raw_parts = [p.strip() for p in normalized.split(',') if p.strip()]
 
         ignore_tokens = {'india', 'bharat', 'in'}
+        street_pattern = re.compile(
+            r'\b(room|flat|floor|wing|block|plot|house|bldg|building|tower|apt|apartment|society|complex|chawl|lane|street|st\.|road|rd\.|marg|nagar|colony|sector|phase|opp\.?|opposite|near|nr\.?|behind|b/h|beside|school|hospital|temple|mandir|masjid|chowk|circle|cross|main|extn|extension)\b',
+            re.IGNORECASE
+        )
         clean_parts = []
         for part in raw_parts:
             # Strip trailing pincode like "Mumbai -400078" or "Mumbai 400078"
-            cleaned = re.sub(r'\s*[-–]?\s*\b\d{5,6}\b.*$', '', part).strip(' -–,')
+            cleaned = re.sub(r'\s*[-–]?\s*\b\d{5,6}\b.*$', '', part).strip(' -–,.')
             if not cleaned:
                 continue
             if cleaned.lower() in ignore_tokens:
@@ -331,12 +335,17 @@ class CandidateListSerializer(serializers.ModelSerializer):
                 continue
             if len(cleaned) <= 2:
                 continue
+            if street_pattern.search(cleaned):
+                continue
             if cleaned.lower() not in [p.lower() for p in clean_parts]:
                 clean_parts.append(cleaned)
-            if len(clean_parts) == 2:
-                break
 
-        return ", ".join(clean_parts) if clean_parts else loc_clean
+        # In Indian addresses, City and State appear at the END of the address
+        if len(clean_parts) >= 2:
+            return ", ".join(clean_parts[-2:])
+        if clean_parts:
+            return clean_parts[0]
+        return loc_clean
 
     # def get_applications_count(self, obj):
     #     return obj.applications.filter(is_deleted=False).count()
